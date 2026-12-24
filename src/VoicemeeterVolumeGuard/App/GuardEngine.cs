@@ -1,0 +1,872 @@
+using System.Threading.Channels;
+using VoicemeeterVolumeGuard.Audio;
+using VoicemeeterVolumeGuard.Core.Audio;
+using VoicemeeterVolumeGuard.Core.Config;
+using VoicemeeterVolumeGuard.Core.Logging;
+using VoicemeeterVolumeGuard.Core.StateMachine;
+using VoicemeeterVolumeGuard.Voicemeeter;
+
+namespace VoicemeeterVolumeGuard.App;
+
+/// <summary>
+/// Serializes all WASAPI COM calls, config I/O, state-machine decisions, and Voicemeeter Remote DLL calls
+/// onto a single dedicated MTA background thread with non-blocking timers and bounded queuing.
+/// </summary>
+internal sealed class GuardEngine : IDisposable
+{
+    private const int ChannelCapacity = 512;
+
+    private readonly ConfigStore _configStore;
+    private readonly RotatingFileLogger _logger;
+    private readonly Channel<GuardWorkItem> _queue;
+    private readonly CancellationTokenSource _cts = new();
+
+    private GuardConfig _config;
+    private volatile GuardConfig _configSnapshot;
+    private volatile GuardStatusSnapshot _statusSnapshot;
+    private GuardState _state;
+    private VolumeGuardStateMachine _sm;
+    private WasapiVolumeMonitor? _wasapi;
+    private VoicemeeterRemoteClient? _vm;
+    private readonly AudiodgOptimizer _audiodg;
+    private AudiodgGuardState _audiodgState = AudiodgGuardState.Disabled;
+    private Thread? _workerThread;
+    private System.Threading.Timer? _healthTimer;
+
+    private bool _vmLaunchHandled;
+    private bool _vmProcessSeen;
+    private long _vmStartupBufferUntilTickMs;
+    private long _vmWaitDeadlineTickMs;
+    private long _nextRevertAllowedTickMs;
+    private bool _pendingDeferredRecheck;
+    private bool _lastReportedNoDevice;
+
+    private long _activeEndpointGeneration;
+    private bool _deviceGuarded;
+    private string _currentDeviceId = string.Empty;
+    private string _currentDeviceName = string.Empty;
+    private int _currentVolumePercent;
+    private bool _currentMuted;
+    private bool _stateDirty;
+    private long _nextStateFlushTickMs = long.MaxValue;
+    private bool _disposed;
+
+    public event Action<GuardStatusSnapshot>? StatusChanged;
+    public event Action<bool, string>? LegacyImportCompleted;
+
+    public GuardConfig CurrentConfigSnapshot => _configSnapshot.Clone();
+    public GuardStatusSnapshot LatestStatus => _statusSnapshot;
+    public ConfigStore ConfigStore => _configStore;
+    public RotatingFileLogger Logger => _logger;
+
+    public GuardEngine(ConfigStore configStore, RotatingFileLogger logger)
+    {
+        _configStore = configStore;
+        _logger = logger;
+        _audiodg = new AudiodgOptimizer(_logger);
+        _config = _configStore.LoadConfig(msg => _logger.Warn(msg));
+        _configSnapshot = _config.Clone();
+        _state = _configStore.LoadState(_config.InitialVolumePercent);
+        var initialSafe = _config.RememberVolume ? _state.LastSafeVolumePercent : _config.InitialVolumePercent;
+        _sm = new VolumeGuardStateMachine(_config, initialSafe);
+        _audiodgState = _config.EnableAudiodgCrackleFix ? AudiodgGuardState.NotRunning : AudiodgGuardState.Disabled;
+        _statusSnapshot = BuildSnapshotUnsafe();
+
+        _queue = Channel.CreateBounded<GuardWorkItem>(new BoundedChannelOptions(ChannelCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+    }
+
+    public void Start()
+    {
+        if (_workerThread is not null) return;
+
+        _vmWaitDeadlineTickMs = Environment.TickCount64 + (_config.VoicemeeterWaitTimeoutSeconds * 1000L);
+        _workerThread = new Thread(WorkerMain)
+        {
+            Name = "VMVolumeGuardWorker",
+            IsBackground = true
+        };
+        _workerThread.SetApartmentState(ApartmentState.MTA);
+        _workerThread.Start();
+
+        var intervalMs = Math.Max(2000, _config.HealthCheckIntervalSeconds * 1000);
+        _healthTimer = new System.Threading.Timer(_ =>
+        {
+            Enqueue(new GuardWorkItem(GuardWorkKind.HealthTick));
+        }, null, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(intervalMs));
+    }
+
+    public void NotifySystemResume() => Enqueue(new GuardWorkItem(GuardWorkKind.SystemResume));
+    public void RequestManualRestartEngine() => Enqueue(new GuardWorkItem(GuardWorkKind.ManualRestartEngine));
+    public void RequestTogglePaused() => Enqueue(new GuardWorkItem(GuardWorkKind.TogglePaused));
+    public void RequestToggleHardCeiling() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleHardCeiling));
+    public void RequestSetHardCeilingPreset(int percent) => Enqueue(new GuardWorkItem(GuardWorkKind.SetHardCeilingPreset, IntValue: percent));
+    public void RequestToggleCeilingUnlocked() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleCeilingUnlocked));
+    public void RequestToggleAudiodgCrackleFix() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleAudiodgCrackleFix));
+    public void RequestReloadConfig() => Enqueue(new GuardWorkItem(GuardWorkKind.ReloadConfig));
+    public void RequestImportLegacyConfig(string filePath) => Enqueue(new GuardWorkItem(GuardWorkKind.ImportLegacyConfig, StringValue: filePath));
+
+    private void Enqueue(GuardWorkItem item)
+    {
+        if (!_disposed)
+        {
+            _queue.Writer.TryWrite(item);
+        }
+    }
+
+    private static DateTimeOffset MonotonicNow() =>
+        DateTimeOffset.FromUnixTimeMilliseconds(Environment.TickCount64);
+
+    private GuardStatusSnapshot BuildSnapshotUnsafe()
+    {
+        return new GuardStatusSnapshot(
+            IsPaused: _sm.IsPaused,
+            EnableSpikeGuard: _config.EnableSpikeGuard,
+            EnableHardCeiling: _config.EnableHardCeiling,
+            HardCeilingPercent: _config.HardCeilingPercent,
+            CeilingTemporarilyUnlocked: _sm.CeilingTemporarilyUnlocked,
+            VoicemeeterConnected: _vm?.IsConnected ?? false,
+            VoicemeeterType: _vm?.VoicemeeterType ?? 0,
+            DeviceGuarded: _deviceGuarded,
+            DeviceName: _currentDeviceName,
+            CurrentVolumePercent: _currentVolumePercent,
+            LastSafeVolumePercent: _sm.LastSafeVolumePercent,
+            IsMuted: _currentMuted,
+            BlockedSpikeCount: _sm.BlockedSpikeCount,
+            HasFaderSyncTargets: _config.HasFaderSyncTargets,
+            EnableAudiodgCrackleFix: _config.EnableAudiodgCrackleFix,
+            AudiodgCpuCoreIndex: _config.AudiodgCpuCoreIndex,
+            AudiodgState: _audiodgState);
+    }
+
+    private void WorkerMain()
+    {
+        try
+        {
+            _logger.Info($"GuardEngine starting. Config={_configStore.ConfigPath}, State={_configStore.StatePath}, HardCeiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), FaderSync={_config.HasFaderSyncTargets}");
+
+            _wasapi = new WasapiVolumeMonitor(
+                _logger,
+                onVolumeChanged: (gen, pct, muted, ctx) =>
+                {
+                    Enqueue(new GuardWorkItem(GuardWorkKind.VolumeChanged, Generation: gen, VolumePercent: pct, IsMuted: muted, EventContext: ctx));
+                },
+                onDefaultDeviceChanged: devId =>
+                {
+                    Enqueue(new GuardWorkItem(GuardWorkKind.DefaultDeviceChanged, StringValue: devId));
+                });
+
+            _vm = new VoicemeeterRemoteClient(_logger);
+
+            try
+            {
+                _audiodgState = _audiodg.EnsureOptimized(_config);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Initial audiodg anti-crackle check failed: {ex.Message}");
+            }
+
+            try
+            {
+                BindAndEvaluateStartup();
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Startup audio binding failed; will retry on health ticks.", ex);
+            }
+            PublishStatus();
+
+            try
+            {
+                TryHandleVoicemeeterStartupAndHealth(isStartupAttempt: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Startup Voicemeeter check failed; will retry on health ticks.", ex);
+            }
+            PublishStatus();
+
+            var reader = _queue.Reader;
+            while (!_cts.IsCancellationRequested)
+            {
+                if (!reader.TryRead(out var item))
+                {
+                    RunPeriodicMaintenance();
+                    if (_cts.Token.WaitHandle.WaitOne(250))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (item.Kind == GuardWorkKind.Shutdown)
+                {
+                    break;
+                }
+
+                try
+                {
+                    HandleWorkItem(item);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Unhandled error handling work item {item.Kind}", ex);
+                }
+
+                RunPeriodicMaintenance();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Fatal error in GuardEngine worker loop", ex);
+        }
+        finally
+        {
+            FlushDirtyStateIfDue(force: true);
+            _vm?.Dispose();
+            _wasapi?.Dispose();
+            _logger.Info("GuardEngine stopped.");
+        }
+    }
+
+    private void RunPeriodicMaintenance()
+    {
+        FlushDirtyStateIfDue(force: false);
+
+        if (_pendingDeferredRecheck && Environment.TickCount64 >= _nextRevertAllowedTickMs)
+        {
+            _pendingDeferredRecheck = false;
+            try { ReevaluateCurrentVolume(); } catch (Exception ex) { _logger.Error("Deferred recheck failed", ex); }
+        }
+
+        if (!_vmLaunchHandled && _vmProcessSeen && _vmStartupBufferUntilTickMs > 0 && Environment.TickCount64 >= _vmStartupBufferUntilTickMs)
+        {
+            _vmStartupBufferUntilTickMs = 0;
+            try { TryHandleVoicemeeterStartupAndHealth(isStartupAttempt: false); } catch (Exception ex) { _logger.Error("Buffered Voicemeeter startup failed", ex); }
+            PublishStatus();
+        }
+    }
+
+    private void BindAndEvaluateStartup()
+    {
+        var snap = _wasapi!.InitializeAndBindDefault();
+        if (snap is null)
+        {
+            ResetDeviceStateUnsafe();
+            _lastReportedNoDevice = true;
+            _logger.Warn("No default render audio device available at startup.");
+            return;
+        }
+
+        _lastReportedNoDevice = false;
+        ApplyEndpointSnapshotUnsafe(snap);
+
+        if (!snap.VolumeReadSucceeded)
+        {
+            _logger.Warn($"Bound default device '{snap.DeviceName}', but initial volume read failed.");
+            return;
+        }
+
+        _logger.Info($"Bound default device: '{snap.DeviceName}', vol={snap.VolumePercent}%, muted={snap.IsMuted}, guarded={_deviceGuarded}");
+
+        if (_deviceGuarded)
+        {
+            var decision = _sm.OnStartupReady(snap.VolumePercent, snap.IsMuted, MonotonicNow());
+            ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: true);
+        }
+    }
+
+    private void HandleWorkItem(GuardWorkItem item)
+    {
+        switch (item.Kind)
+        {
+            case GuardWorkKind.VolumeChanged:
+                HandleVolumeChanged(item.Generation, item.VolumePercent, item.IsMuted, item.EventContext);
+                break;
+
+            case GuardWorkKind.DefaultDeviceChanged:
+                HandleDefaultDeviceChanged();
+                break;
+
+            case GuardWorkKind.SystemResume:
+                HandleSystemResume();
+                break;
+
+            case GuardWorkKind.HealthTick:
+                HandleHealthTick();
+                break;
+
+            case GuardWorkKind.ManualRestartEngine:
+                PerformEngineRestartWithRecheck("manual");
+                break;
+
+            case GuardWorkKind.PostRestartRecheck:
+                HandlePostRestartRecheck();
+                break;
+
+            case GuardWorkKind.TogglePaused:
+                var nextPaused = !_sm.IsPaused;
+                _sm.SetPaused(nextPaused);
+                _logger.Info(nextPaused ? "Guard paused by user." : "Guard resumed by user.");
+                if (!nextPaused)
+                {
+                    ReevaluateCurrentVolume();
+                }
+                PublishStatus();
+                break;
+
+            case GuardWorkKind.ToggleHardCeiling:
+                ApplyHardCeilingUpdate(!_config.EnableHardCeiling, _config.HardCeilingPercent);
+                break;
+
+            case GuardWorkKind.SetHardCeilingPreset:
+                ApplyHardCeilingUpdate(true, item.IntValue);
+                break;
+
+            case GuardWorkKind.ToggleCeilingUnlocked:
+                var nextUnlocked = !_sm.CeilingTemporarilyUnlocked;
+                var persistOnLock = _sm.SetCeilingTemporarilyUnlocked(nextUnlocked);
+                if (persistOnLock.HasValue)
+                {
+                    MarkStateDirty(persistOnLock.Value);
+                }
+                _logger.Info(nextUnlocked ? "Hard ceiling temporarily unlocked by user." : "Hard ceiling re-locked by user.");
+                if (!nextUnlocked)
+                {
+                    ReevaluateCurrentVolume();
+                }
+                PublishStatus();
+                break;
+
+            case GuardWorkKind.ToggleAudiodgCrackleFix:
+                ApplyAudiodgCrackleFixUpdate(!_config.EnableAudiodgCrackleFix);
+                break;
+
+            case GuardWorkKind.ReloadConfig:
+                HandleReloadConfig();
+                break;
+
+            case GuardWorkKind.ImportLegacyConfig:
+                HandleImportLegacyConfig(item.StringValue);
+                break;
+        }
+    }
+
+    private void ApplyHardCeilingUpdate(bool enabled, int percent)
+    {
+        var updated = _config.Clone();
+        updated.EnableHardCeiling = enabled;
+        updated.HardCeilingPercent = Math.Clamp(percent, 10, 100);
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json for hard ceiling change", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        var persist = _sm.UpdateConfig(_config);
+        if (enabled)
+        {
+            var lockPersist = _sm.SetCeilingTemporarilyUnlocked(false);
+            persist = lockPersist ?? persist;
+        }
+        if (persist.HasValue)
+        {
+            MarkStateDirty(persist.Value);
+        }
+
+        _logger.Info($"Hard ceiling updated: enabled={_config.EnableHardCeiling}, limit={_config.HardCeilingPercent}%");
+        ReevaluateCurrentVolume();
+        PublishStatus();
+    }
+
+    private void ApplyAudiodgCrackleFixUpdate(bool enabled)
+    {
+        var updated = _config.Clone();
+        updated.EnableAudiodgCrackleFix = enabled;
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json for audiodg anti-crackle change", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        if (enabled)
+        {
+            _audiodg.ResetAccessDeniedFlag();
+        }
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        _logger.Info($"audiodg anti-crackle toggled: enabled={enabled}, state={_audiodgState}");
+        PublishStatus();
+    }
+
+    private void HandleReloadConfig()
+    {
+        var loaded = _configStore.LoadConfig(msg => _logger.Warn(msg), fallbackConfig: _config);
+        _config = loaded;
+        _configSnapshot = loaded.Clone();
+        var persist = _sm.UpdateConfig(_config);
+        if (persist.HasValue)
+        {
+            MarkStateDirty(persist.Value);
+        }
+        _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
+        _audiodg.ResetAccessDeniedFlag();
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        _logger.Info($"Config reloaded: HardCeiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), SpikeGuard={_config.EnableSpikeGuard}, FaderSync={_config.HasFaderSyncTargets}, AudiodgFix={_config.EnableAudiodgCrackleFix}({_audiodgState})");
+        ReevaluateCurrentVolume();
+        PublishStatus();
+    }
+
+    private void HandleImportLegacyConfig(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        try
+        {
+            var migrated = LegacySettingsMigrator.MigrateFromFile(filePath, _config);
+            _configStore.SaveConfig(migrated);
+            _config = migrated;
+            _configSnapshot = migrated.Clone();
+            var persist = _sm.UpdateConfig(_config);
+            if (persist.HasValue)
+            {
+                MarkStateDirty(persist.Value);
+            }
+            _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
+            _audiodg.ResetAccessDeniedFlag();
+            _audiodgState = _audiodg.EnsureOptimized(_config);
+            _logger.Info($"Imported legacy settings from '{filePath}': initial={migrated.InitialVolumePercent}%, faderSync={migrated.HasFaderSyncTargets}, audiodgFix={migrated.EnableAudiodgCrackleFix}({_audiodgState})");
+            ReevaluateCurrentVolume();
+            PublishStatus();
+            LegacyImportCompleted?.Invoke(true, $"{migrated.InitialVolumePercent}%|{(migrated.HasFaderSyncTargets ? "1" : "0")}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error($"Failed to import legacy settings from '{filePath}'", ex);
+            LegacyImportCompleted?.Invoke(false, ex.Message);
+        }
+    }
+
+    private void HandleHealthTick()
+    {
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+
+        if (_wasapi is not null)
+        {
+            if (string.IsNullOrEmpty(_currentDeviceName))
+            {
+                HandleDefaultDeviceChanged();
+            }
+            else if (!_wasapi.NotificationCallbackRegistered)
+            {
+                var currentDefaultId = _wasapi.TryGetCurrentDefaultDeviceId();
+                if (!string.Equals(currentDefaultId ?? string.Empty, _currentDeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.Info("Detected default device change via fallback poll.");
+                    HandleDefaultDeviceChanged();
+                }
+            }
+        }
+
+        TryHandleVoicemeeterStartupAndHealth(isStartupAttempt: false);
+        PublishStatus();
+    }
+
+    private void HandleVolumeChanged(long generation, int percent, bool muted, Guid eventContext)
+    {
+        if (eventContext == VolumeGuardStateMachine.SelfEventContext)
+        {
+            return;
+        }
+
+        // Drop stale callbacks from previously bound endpoints.
+        if (generation != 0 && generation != _activeEndpointGeneration)
+        {
+            return;
+        }
+
+        _currentVolumePercent = percent;
+        _currentMuted = muted;
+
+        if (!_deviceGuarded)
+        {
+            PublishStatus();
+            return;
+        }
+
+        var decision = _sm.OnVolumeNotification(percent, muted, eventContext, MonotonicNow());
+        ApplyDecision(decision, percent, muted, skipEngineRestart: false);
+        PublishStatus();
+    }
+
+    private void HandleDefaultDeviceChanged()
+    {
+        var snap = _wasapi!.RebindDefaultEndpoint();
+        if (snap is null)
+        {
+            ResetDeviceStateUnsafe();
+            if (!_lastReportedNoDevice)
+            {
+                _lastReportedNoDevice = true;
+                _logger.Warn("Default render device changed to none / unavailable.");
+            }
+            PublishStatus();
+            return;
+        }
+
+        _lastReportedNoDevice = false;
+        ApplyEndpointSnapshotUnsafe(snap);
+
+        if (!snap.VolumeReadSucceeded)
+        {
+            _logger.Warn($"Default device changed to '{snap.DeviceName}', but volume read failed.");
+            PublishStatus();
+            return;
+        }
+
+        _logger.Info($"Default device changed: '{snap.DeviceName}', vol={snap.VolumePercent}%, muted={snap.IsMuted}, guarded={_deviceGuarded}");
+
+        if (_deviceGuarded)
+        {
+            var decision = _sm.OnDeviceChanged(snap.DeviceName, snap.VolumePercent, snap.IsMuted, MonotonicNow());
+            ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: false);
+        }
+
+        PublishStatus();
+    }
+
+    private void HandleSystemResume()
+    {
+        _logger.Info("WM_POWERBROADCAST resume event received.");
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        var snap = _wasapi!.RebindDefaultEndpoint();
+        if (snap is null)
+        {
+            ResetDeviceStateUnsafe();
+            if (!_lastReportedNoDevice)
+            {
+                _lastReportedNoDevice = true;
+                _logger.Warn("No default render device available immediately after system resume.");
+            }
+            if (_config.RestartAudioEngineOnResume)
+            {
+                PerformEngineRestartWithRecheck("system-resume");
+            }
+            PublishStatus();
+            return;
+        }
+
+        _lastReportedNoDevice = false;
+        ApplyEndpointSnapshotUnsafe(snap);
+
+        if (_deviceGuarded && snap.VolumeReadSucceeded)
+        {
+            var decision = _sm.OnSystemResume(snap.VolumePercent, snap.IsMuted, MonotonicNow());
+            ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: false);
+        }
+        else if (_config.RestartAudioEngineOnResume)
+        {
+            PerformEngineRestartWithRecheck("system-resume");
+        }
+
+        PublishStatus();
+    }
+
+    private void HandlePostRestartRecheck()
+    {
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        var read = _wasapi?.TryReadVolume();
+        if (read is null) return;
+        _currentVolumePercent = read.Value.percent;
+        _currentMuted = read.Value.muted;
+
+        if (_deviceGuarded)
+        {
+            var decision = _sm.OnEngineRestarted(read.Value.percent, read.Value.muted, MonotonicNow());
+            ApplyDecision(decision, read.Value.percent, read.Value.muted, skipEngineRestart: true);
+        }
+        PublishStatus();
+    }
+
+    private void ReevaluateCurrentVolume()
+    {
+        if (!_deviceGuarded) return;
+        var read = _wasapi?.TryReadVolume();
+        if (read is null) return;
+        _currentVolumePercent = read.Value.percent;
+        _currentMuted = read.Value.muted;
+
+        var decision = _sm.OnVolumeNotification(read.Value.percent, read.Value.muted, Guid.Empty, MonotonicNow());
+        ApplyDecision(decision, read.Value.percent, read.Value.muted, skipEngineRestart: true);
+    }
+
+    private void TryHandleVoicemeeterStartupAndHealth(bool isStartupAttempt)
+    {
+        if (_vm is null) return;
+
+        if (!_vmLaunchHandled)
+        {
+            var nowTick = Environment.TickCount64;
+            var vmRunning = VoicemeeterRemoteClient.IsVoicemeeterProcessRunning();
+            if (!vmRunning && nowTick < _vmWaitDeadlineTickMs)
+            {
+                if (isStartupAttempt)
+                {
+                    _logger.Info($"Waiting asynchronously for Voicemeeter process (up to {_config.VoicemeeterWaitTimeoutSeconds}s); WASAPI spike guard is already active.");
+                }
+                return;
+            }
+
+            // Non-blocking startup buffer before first login/restart.
+            if (vmRunning && !_vmProcessSeen)
+            {
+                _vmProcessSeen = true;
+                if (_config.StartupBufferSeconds > 0 && !isStartupAttempt)
+                {
+                    _vmStartupBufferUntilTickMs = nowTick + (_config.StartupBufferSeconds * 1000L);
+                    _logger.Info($"Voicemeeter process detected; buffering {_config.StartupBufferSeconds}s non-blockingly before connect.");
+                    return;
+                }
+            }
+
+            if (_vmStartupBufferUntilTickMs > 0 && nowTick < _vmStartupBufferUntilTickMs)
+            {
+                return;
+            }
+
+            if (_vm.EnsureConnected())
+            {
+                _vmLaunchHandled = true;
+                if (_config.RestartAudioEngineOnAppLaunch)
+                {
+                    PerformEngineRestartWithRecheck("app-launch");
+                }
+                else if (_config.HasFaderSyncTargets)
+                {
+                    _vm.SyncFaders(_currentVolumePercent, _currentMuted, _config);
+                }
+                return;
+            }
+
+            if (nowTick >= _vmWaitDeadlineTickMs)
+            {
+                _vmLaunchHandled = true;
+                _logger.Warn("Voicemeeter wait timeout reached; continuing with WASAPI spike guard and periodic reconnection.");
+            }
+            return;
+        }
+
+        _ = _vm.EnsureConnected();
+    }
+
+    private void PerformEngineRestartWithRecheck(string reason)
+    {
+        if (_vm is null) return;
+        _logger.Info($"Triggering Voicemeeter audio engine restart ({reason}).");
+        _ = _vm.RestartAudioEngine();
+        ScheduleDelayedRecheck(TimeSpan.FromSeconds(2));
+        ScheduleDelayedRecheck(TimeSpan.FromSeconds(6));
+    }
+
+    private void ScheduleDelayedRecheck(TimeSpan delay)
+    {
+        CancellationToken token;
+        try
+        {
+            if (_disposed) return;
+            token = _cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        _ = Task.Delay(delay, token).ContinueWith(_ =>
+        {
+            if (!token.IsCancellationRequested)
+            {
+                Enqueue(new GuardWorkItem(GuardWorkKind.PostRestartRecheck));
+            }
+        }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+    }
+
+    private void ApplyDecision(GuardDecision decision, int observedPercent, bool isMuted, bool skipEngineRestart)
+    {
+        if (decision.Ignored) return;
+
+        if (!string.IsNullOrEmpty(decision.LogMessage))
+        {
+            if (decision.BlockedSpike) _logger.Warn(decision.LogMessage);
+            else _logger.Info(decision.LogMessage);
+        }
+
+        var effectivePercent = observedPercent;
+        var allowFaderSync = decision.SyncVoicemeeter;
+
+        if (decision.RevertToPercent.HasValue)
+        {
+            var target = decision.RevertToPercent.Value;
+            // NEVER forward an un-reverted spike (e.g. 100%) to Voicemeeter faders.
+            effectivePercent = target;
+
+            if (_wasapi is not null)
+            {
+                var nowTick = Environment.TickCount64;
+                if (decision.ThrottledDelayMs > 0 && nowTick < _nextRevertAllowedTickMs)
+                {
+                    // Non-blocking throttle: defer repeated writes until cooldown expires.
+                    _pendingDeferredRecheck = true;
+                    allowFaderSync = false;
+                }
+                else
+                {
+                    if (_wasapi.TrySetVolumePercent(target, out var invalidated))
+                    {
+                        _currentVolumePercent = target;
+                    }
+                    else
+                    {
+                        allowFaderSync = false;
+                        if (invalidated)
+                        {
+                            _logger.Warn("Endpoint invalidated during revert; queuing rebind.");
+                            Enqueue(new GuardWorkItem(GuardWorkKind.DefaultDeviceChanged));
+                        }
+                    }
+
+                    if (decision.ThrottledDelayMs > 0)
+                    {
+                        _nextRevertAllowedTickMs = nowTick + decision.ThrottledDelayMs;
+                        _pendingDeferredRecheck = true;
+                    }
+                }
+            }
+            else
+            {
+                allowFaderSync = false;
+            }
+        }
+
+        if (decision.PersistVolumePercent.HasValue)
+        {
+            MarkStateDirty(decision.PersistVolumePercent.Value);
+        }
+
+        if (allowFaderSync && _vm is not null && _vm.IsConnected)
+        {
+            _vm.SyncFaders(effectivePercent, isMuted, _config);
+        }
+
+        if (decision.RestartAudioEngine && !skipEngineRestart)
+        {
+            PerformEngineRestartWithRecheck("state-machine");
+        }
+    }
+
+    private void ApplyEndpointSnapshotUnsafe(EndpointSnapshot snap)
+    {
+        _activeEndpointGeneration = snap.Generation;
+        _currentDeviceId = snap.DeviceId;
+        _currentDeviceName = snap.DeviceName;
+        if (snap.VolumeReadSucceeded)
+        {
+            _currentVolumePercent = snap.VolumePercent;
+            _currentMuted = snap.IsMuted;
+        }
+        _deviceGuarded = DeviceFilter.ShouldGuardDevice(snap.DeviceName, _config);
+    }
+
+    private void ResetDeviceStateUnsafe()
+    {
+        _activeEndpointGeneration = 0;
+        _currentDeviceId = string.Empty;
+        _currentDeviceName = string.Empty;
+        _currentVolumePercent = 0;
+        _currentMuted = false;
+        _deviceGuarded = false;
+    }
+
+    private void MarkStateDirty(int safePercent)
+    {
+        _state.LastSafeVolumePercent = safePercent;
+        _stateDirty = true;
+        _nextStateFlushTickMs = Environment.TickCount64 + 1500;
+    }
+
+    private void FlushDirtyStateIfDue(bool force)
+    {
+        if (!_stateDirty) return;
+        if (!force && Environment.TickCount64 < _nextStateFlushTickMs) return;
+
+        try
+        {
+            _configStore.SaveState(_state);
+            _stateDirty = false;
+            _nextStateFlushTickMs = long.MaxValue;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Failed to persist state.json: {ex.Message}");
+        }
+    }
+
+    private void PublishStatus()
+    {
+        var snap = BuildSnapshotUnsafe();
+        _statusSnapshot = snap;
+        try
+        {
+            StatusChanged?.Invoke(snap);
+        }
+        catch
+        {
+            // UI event handler failures must not destabilize worker loop.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _healthTimer?.Dispose();
+        _queue.Writer.TryWrite(new GuardWorkItem(GuardWorkKind.Shutdown));
+        _cts.Cancel();
+
+        var joined = false;
+        try
+        {
+            joined = _workerThread?.Join(TimeSpan.FromSeconds(5)) ?? true;
+        }
+        catch
+        {
+            joined = false;
+        }
+
+        if (joined)
+        {
+            _cts.Dispose();
+        }
+        else
+        {
+            _logger.Warn("Worker thread did not exit within 5s; skipping CTS dispose to avoid race.");
+        }
+    }
+}

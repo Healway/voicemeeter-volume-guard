@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>VoicemeeterVolumeGuard</AssemblyName>
+    <RootNamespace>VoicemeeterVolumeGuard</RootNamespace>
+    <Version>0.1.0</Version>
+    <Product>Voicemeeter Volume Guard</Product>
+    <Description>Lightweight event-driven Windows volume spike guard and Voicemeeter sync tray utility.</Description>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <PublishAot>false</PublishAot>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\VoicemeeterVolumeGuard.Core\VoicemeeterVolumeGuard.Core.csproj" />
+  </ItemGroup>
+
+</Project>

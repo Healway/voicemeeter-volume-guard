@@ -1,0 +1,87 @@
+# Voicemeeter Volume Guard
+
+[中文说明](./README.zh-CN.md) | **English**
+
+A lightweight, event-driven Windows system tray utility that prevents unexpected **100% volume spikes** (common with HDMI/display re-enumeration, remote desktop reconnects, or Voicemeeter engine restarts) and optionally syncs Windows default output volume/mute to Voicemeeter Strips and Buses.
+
+> Built as a clean-room .NET 8 replacement for the unmaintained Node/pkg-based `voicemeeter-windows-volume` (which suffers from race conditions that remember `100%` before reverting, polling overhead, and Windows locale issues on engine restart).
+
+## Features
+
+- **Event-driven WASAPI monitoring** — Uses `IAudioEndpointVolumeCallback` + `IMMNotificationClient` instead of 100 ms polling. All callbacks enqueue onto a single dedicated worker thread to prevent COM re-entrancy deadlocks.
+- **Atomic 100% spike guard (three-layer defense)**
+  1. **Self-write isolation (`EventContext` GUID)**: Writes performed by the guard carry a dedicated GUID so callbacks immediately ignore self-triggered echoes.
+  2. **Step-jump guard**: Normal gradual adjustments (e.g., volume key holds) update the remembered safe volume. Sudden single-step jumps (e.g., `34% -> 100%`) are reverted **before** touching the remembered value.
+  3. **Grace periods & optional hard ceiling**: Startup, device-change, and system-resume grace windows block abrupt jumps. An optional hard ceiling (default `80%`, one-click unlock in tray) prevents volume from exceeding a safe cap even by accident.
+- **Zero-fader mode as a first-class citizen** — Leaving `SyncedStrips` and `SyncedBuses` empty keeps pure spike protection active without touching any Voicemeeter fader.
+- **Built-in `audiodg.exe` anti-crackle guard** — Enabled by default. When running elevated (e.g., via scheduled logon task), automatically pins `audiodg.exe` to a single non-zero logical CPU core (default Core 1) and raises its priority to `High`, eliminating WDM buffer drift/robotic crackling after long uptimes. Automatically re-applies if `audiodg.exe` restarts in the background; degrades gracefully with a single warning when running without admin privileges, and restores defaults if toggled off in the tray menu.
+- **Native power event handling** — Listens to `WM_POWERBROADCAST` directly (locale-independent on non-English Windows) with resume debouncing.
+- **Safe Voicemeeter lifecycle** — Waits asynchronously for Voicemeeter and `VoicemeeterRemote64.dll` to come online without delaying WASAPI protection, runs an optional single engine restart on launch, and monitors health every 8 seconds.
+- **Zero modification to Voicemeeter XML** — Never edits your Voicemeeter configuration files.
+- **Single-instance Mutex, atomic config/state persistence, rotating logs** — Config lives in `%APPDATA%\VoicemeeterVolumeGuard\config.json`, runtime remembered volume in `%APPDATA%\VoicemeeterVolumeGuard\state.json`, and logs in `%LOCALAPPDATA%\VoicemeeterVolumeGuard\logs\guard.log`.
+- **Legacy migration** — Smoothly imports key settings (including `toggles[]` overrides) from legacy `settings.json`.
+
+## Quick Start
+
+### Build from source
+
+Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows (x64):
+
+```powershell
+dotnet test VoicemeeterVolumeGuard.sln -c Release
+
+# Self-contained single-file (~68 MB, no .NET 8 Desktop Runtime required)
+dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
+  -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:EnableCompressionInSingleFile=true -p:DebugType=none -o dist
+
+# Framework-dependent single-file (~275 KB, requires .NET 8 Desktop Runtime)
+dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
+  -c Release -r win-x64 --self-contained false `
+  -p:PublishSingleFile=true -p:DebugType=none -o dist-lite
+```
+
+### CLI Options
+
+- `--self-test` — Prints a JSON diagnostic report (default output device, volume/mute, Voicemeeter DLL detection and login status, config path) and exits.
+- `--migrate-legacy <path-to-old-settings.json>` — Imports legacy settings into `config.json` and exits.
+- `--config <custom-config-path>` — Uses an alternate `config.json` path.
+
+## Key Configuration Fields (`config.json`)
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `EnableSpikeGuard` | `true` | Enable atomic spike protection |
+| `SpikeThresholdPercent` | `98` | Target high-volume zone treated as a spike |
+| `StepJumpThresholdPercent` | `20` | Minimum single-step jump (%) to block during spike/grace checks |
+| `LargeJumpThresholdPercent` | `35` | Large single-step jump (%) blocked outside grace windows when landing ≥ 80% |
+| `EnableHardCeiling` | `true` | Enable hard volume ceiling (toggle or temporarily unlock via tray menu) |
+| `HardCeilingPercent` | `80` | Maximum allowed volume (%) when hard ceiling is enabled |
+| `EnableAudiodgCrackleFix` | `true` | Pin `audiodg.exe` to one CPU core + High priority (requires admin; degrades gracefully) |
+| `AudiodgCpuCoreIndex` | `1` | 0-based logical core index for `audiodg.exe` (default `1` avoids Core 0 interrupts) |
+| `AudiodgHighPriority` | `true` | Raise `audiodg.exe` priority class to `High` when anti-crackle guard is active |
+| `InitialVolumePercent` | `40` | Fallback safe volume (%) before a user level is recorded |
+| `RememberVolume` | `true` | Persist last safe volume across restarts in `state.json` |
+| `StartupGraceSeconds` | `10` | Grace window after launch/engine restart |
+| `DeviceChangeGraceSeconds` | `8` | Grace window after default output device changes |
+| `ResumeGraceSeconds` | `10` | Grace window after waking from sleep/hibernation |
+| `RestartAudioEngineOnAppLaunch` | `true` | Trigger `Command.Restart` once after Voicemeeter is ready |
+| `RestartAudioEngineOnResume` | `false` | Optionally restart engine after system wake |
+| `SyncedStrips` / `SyncedBuses` | `[]` | 0-based indices (`0..7`) to sync; empty = pure spike-guard mode |
+| `SyncMute` | `true` | One-way mute sync from Windows default render device to synced faders |
+| `LimitDbGainTo0` | `false` | Clamp synced Voicemeeter gain ceiling to `0 dB` |
+| `LinearVolumeScale` | `false` | Use linear mapping instead of logarithmic loudness curve |
+| `DeviceBlacklist` | `["Microsoft Streaming Service Proxy", "Volume", "Xvd"]` | Substrings ignored when switching default device |
+| `DeviceWhitelistKeywords` | `[]` | Optional keywords; when non-empty, only matching endpoints are guarded |
+| `GitHubRepo` | `""` | Optional `owner/repo` for manual GitHub Release update checks |
+
+## Safety & Privacy
+
+- All data stays 100% local. No telemetry or background network calls.
+- GitHub Release update checks only run when manually triggered from the tray menu and only if `GitHubRepo` is configured.
+- This project never modifies Voicemeeter XML files or deletes legacy tool installations.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

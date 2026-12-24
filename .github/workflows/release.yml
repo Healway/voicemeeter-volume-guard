@@ -1,0 +1,55 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore VoicemeeterVolumeGuard.sln
+
+      - name: Test
+        run: dotnet test tests/VoicemeeterVolumeGuard.Tests/VoicemeeterVolumeGuard.Tests.csproj -c Release --no-restore
+
+      - name: Publish Single-File (win-x64 self-contained)
+        run: >
+          dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o dist
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoicemeeterVolumeGuard-win-x64
+          path: dist/VoicemeeterVolumeGuard.exe
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/VoicemeeterVolumeGuard.exe
+          generate_release_notes: true

@@ -1,0 +1,19 @@
+# Build artifacts
+bin/
+obj/
+dist/
+dist-lite/
+publish/
+out/
+
+# IDE & editor
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+
+# Local machine-specific scripts and backups (never commit)
+_local/
+_过程文件/
+*.bak
