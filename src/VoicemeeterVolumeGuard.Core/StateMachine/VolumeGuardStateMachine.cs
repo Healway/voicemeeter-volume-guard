@@ -78,9 +78,19 @@ public sealed class VolumeGuardStateMachine
             var target = ClampSafeTarget(LastSafeVolumePercent);
             if (currentVolumePercent != target)
             {
-                return BuildRevertDecision(monotonicNow, currentVolumePercent, target,
-                    $"Startup apply initial/remembered volume: {currentVolumePercent}% -> {target}%.",
-                    restartAudioEngine: shouldRestart, isSpike: false);
+                var jump = currentVolumePercent - target;
+                var isSpike = _config.EnableSpikeGuard &&
+                              currentVolumePercent >= _config.SpikeThresholdPercent &&
+                              jump >= _config.StepJumpThresholdPercent;
+                if (isSpike)
+                {
+                    BlockedSpikeCount++;
+                }
+                var msg = isSpike
+                    ? $"Spike blocked [startup]: {target}% -> {currentVolumePercent}% (jump +{jump}%). Reverting to {target}%."
+                    : $"Startup apply initial/remembered volume: {currentVolumePercent}% -> {target}%.";
+                return BuildRevertDecision(monotonicNow, currentVolumePercent, target, msg,
+                    restartAudioEngine: shouldRestart, isSpike: isSpike);
             }
         }
 

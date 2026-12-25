@@ -114,13 +114,14 @@ public sealed class VolumeGuardStateMachineTests
     }
 
     [Fact]
-    public void ApplyInitialVolumeOnStartup_RevertsToConfiguredInitialOrRememberedValue()
+    public void ApplyInitialVolumeOnStartup_RevertsEvenSmallDriftToRememberedValue()
     {
-        var cfg = DefaultConfig();
-        cfg.ApplyInitialVolumeOnStartup = true;
+        var cfg = new GuardConfig();
+        Assert.True(cfg.ApplyInitialVolumeOnStartup);
         var sm = new VolumeGuardStateMachine(cfg, initialSafeVolumePercent: 34);
 
-        var startup = sm.OnStartupReady(52, false, BaseTime);
+        // Even a small +16% drift (< 20% step threshold) must restore to 34% on startup.
+        var startup = sm.OnStartupReady(50, false, BaseTime);
         Assert.Equal(34, startup.RevertToPercent);
         Assert.True(startup.RestartAudioEngine);
         Assert.Equal(34, sm.LastSafeVolumePercent);

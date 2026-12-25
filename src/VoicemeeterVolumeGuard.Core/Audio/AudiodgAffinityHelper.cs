@@ -17,7 +17,7 @@ public static class AudiodgAffinityHelper
         return count >= 64 ? unchecked((nint)(-1L)) : (nint)((1L << count) - 1L);
     }
 
-    public static int CoreIndexFromLegacyMask(long affinityMask, int defaultCoreIndex = 1)
+    public static int CoreIndexFromLegacyMask(long affinityMask, int defaultCoreIndex = 2)
     {
         if (affinityMask == 0)
         {

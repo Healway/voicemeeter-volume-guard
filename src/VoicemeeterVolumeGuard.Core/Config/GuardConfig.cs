@@ -12,12 +12,14 @@ public sealed class GuardConfig
     public int HardCeilingPercent { get; set; } = 80;
 
     public bool EnableAudiodgCrackleFix { get; set; } = true;
-    public int AudiodgCpuCoreIndex { get; set; } = 1;
+    public int AudiodgCpuCoreIndex { get; set; } = 2;
     public bool AudiodgHighPriority { get; set; } = true;
 
     public int InitialVolumePercent { get; set; } = 40;
     public bool RememberVolume { get; set; } = true;
-    public bool ApplyInitialVolumeOnStartup { get; set; } = false;
+    public bool ApplyInitialVolumeOnStartup { get; set; } = true;
+
+    public string Language { get; set; } = "auto";
 
     public int StartupGraceSeconds { get; set; } = 10;
     public int DeviceChangeGraceSeconds { get; set; } = 8;
@@ -64,6 +66,7 @@ public sealed class GuardConfig
         HardCeilingPercent = Math.Clamp(HardCeilingPercent, 10, 100);
         AudiodgCpuCoreIndex = Math.Clamp(AudiodgCpuCoreIndex, 0, 63);
         InitialVolumePercent = Math.Clamp(InitialVolumePercent, 0, 100);
+        Language = NormalizeLanguage(Language);
 
         StartupGraceSeconds = Math.Clamp(StartupGraceSeconds, 0, 120);
         DeviceChangeGraceSeconds = Math.Clamp(DeviceChangeGraceSeconds, 0, 120);
@@ -110,6 +113,7 @@ public sealed class GuardConfig
             InitialVolumePercent = InitialVolumePercent,
             RememberVolume = RememberVolume,
             ApplyInitialVolumeOnStartup = ApplyInitialVolumeOnStartup,
+            Language = Language,
             StartupGraceSeconds = StartupGraceSeconds,
             DeviceChangeGraceSeconds = DeviceChangeGraceSeconds,
             ResumeGraceSeconds = ResumeGraceSeconds,
@@ -136,6 +140,15 @@ public sealed class GuardConfig
     }
 
     public bool HasFaderSyncTargets => SyncedStrips.Count > 0 || SyncedBuses.Count > 0;
+
+    public static string NormalizeLanguage(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "auto";
+        var v = value.Trim().ToLowerInvariant();
+        if (v is "zh" or "zh-cn" or "zh-hans" or "zh-sg") return "zh-CN";
+        if (v is "en" or "en-us" or "en-gb") return "en-US";
+        return "auto";
+    }
 
     private static List<int> SanitizeIndices(List<int>? items)
     {

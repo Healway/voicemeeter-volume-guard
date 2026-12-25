@@ -14,7 +14,9 @@
   2. **单跳阶跃拦截（Step-Jump Guard）**：正常小步进调音（如长按音量加键）更新安全记忆值；突然单跳直冲高音量区（如 `34% → 100%`）**先拦截回滚，严禁覆写安全记忆**。
   3. **宽限期 + 可选硬上限天花板**：启动、切换默认播放设备与系统唤醒后自动进入保护宽限期；默认开启温和的 **80% 硬上限天花板**（日常 30–60% 无感，托盘右键可一键临时解锁至 100% 或自由切换预设/关闭）。
 - **零推子绑定为一等公民**：`SyncedStrips` / `SyncedBuses` 留空时，不碰任何 Voicemeeter 推子，纯防 100% 守护照常工作。
-- **内置 `audiodg.exe` 防震颤/爆音守护**：默认开启。以管理员权限运行（例如高权限登录自启任务）时，自动将 Windows 音频引擎 `audiodg.exe` 锁定到单颗非 0 号逻辑核心（默认 Core 1）并设为 `High` 高优先级，有效防止长跑后 WDM 缓冲失步导致的震颤与爆音；即使 `audiodg.exe` 后台重启换了 PID 也会自动重锁；非管理员权限下优雅降级（仅告警一次，不影响防 100% 守护），托盘取消勾选后自动恢复系统默认。
+- **原生中英双语设置面板（简体中文 / English）**：双击托盘图标，或在后台常驻时双击桌面快捷方式即可呼出图形设置窗口。默认 `auto` 自动跟随系统语言，也可随时手动切换 `简体中文` / `English`。
+- **每次启动强制恢复记忆音量**：默认同时开启 `RememberVolume` 与 `ApplyInitialVolumeOnStartup`，确保开机或重启工具后音量严格恢复为上次调好的数值（即使系统开机音量仅轻微偏移、未达到 20% 飙升阈值也会精准拉回）。
+- **内置 `audiodg.exe` 防震颤/爆音守护**：默认开启。以管理员权限运行（例如高权限登录自启任务）时，自动将 Windows 音频引擎 `audiodg.exe` 锁定到单颗非 0 号逻辑核心（默认 Core 2，避开承担系统中断的物理 Core 0 及其超线程兄弟）并设为 `High` 高优先级，有效防止长跑后 WDM 缓冲失步导致的震颤与爆音；即使 `audiodg.exe` 后台重启换了 PID 也会自动重锁；非管理员权限下优雅降级（仅告警一次，不影响防 100% 守护），托盘取消勾选后自动恢复系统默认。
 - **原生电源事件监听**：直接监听 Win32 `WM_POWERBROADCAST`（带唤醒消息去重防抖），与系统语言完全无关。
 - **稳态启动与健康检查**：异步等待 Voicemeeter 及 `VoicemeeterRemote64.dll` 就绪（不阻塞 WASAPI 防护立即生效），可选启动时重启一次引擎并做二次音量复核，每 8 秒轻量检查连接存活。
 - **零侵入 Voicemeeter 配置**：绝不读写或修改 Voicemeeter 的 XML 配置文件。
@@ -44,7 +46,9 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 
 ### 命令行参数
 
-- `--self-test`：输出 JSON 自检信息（当前默认输出设备、音量/静音、Voicemeeter DLL 路径及登录状态、配置路径）并退出。
+- `--settings`：启动时直接打开设置窗口（若已在后台运行，则唤醒已有实例的设置窗口）。
+- `--silent`：静默启动到托盘（首个实例默认即为静默驻留）。
+- `--self-test`：输出 JSON 自检信息（当前默认输出设备、音量/静音、Voicemeeter DLL 路径及登录状态、`audiodg` 状态、配置路径）并退出。
 - `--migrate-legacy <旧版settings.json路径>`：导入旧版配置至 `config.json` 并退出。
 - `--config <自定义配置文件路径>`：指定替代的 `config.json`。
 
@@ -59,10 +63,12 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 | `EnableHardCeiling` | `true` | 硬上限天花板开关（托盘菜单可一键切换或临时解锁） |
 | `HardCeilingPercent` | `80` | 开启硬上限时的最高允许音量（%） |
 | `EnableAudiodgCrackleFix` | `true` | 自动将 `audiodg.exe` 锁单核并设为高优先级防震颤/爆音（需提权，否则优雅降级） |
-| `AudiodgCpuCoreIndex` | `1` | 锁定给 `audiodg.exe` 的 0 起始逻辑核编号（默认 `1` 避开 Core 0 中断） |
+| `AudiodgCpuCoreIndex` | `2` | 锁定给 `audiodg.exe` 的 0 起始逻辑核编号（默认 `2` 避开物理 Core 0 及其超线程兄弟） |
 | `AudiodgHighPriority` | `true` | 防震颤开启时是否将 `audiodg.exe` 设为 `High` 高优先级 |
 | `InitialVolumePercent` | `40` | 尚无记忆音量时的默认安全音量（%） |
 | `RememberVolume` | `true` | 跨重启记忆最后安全音量（独立保存在 `state.json`） |
+| `ApplyInitialVolumeOnStartup` | `true` | 每次启动时强制将音量恢复为上次记忆值（或初始保底音量） |
+| `Language` | `"auto"` | 界面语言：`"auto"`（跟随系统语言）、`"zh-CN"` 或 `"en-US"` |
 | `StartupGraceSeconds` | `10` | 启动及引擎重启后的保护宽限期（秒） |
 | `DeviceChangeGraceSeconds` | `8` | 默认播放设备切换后的保护宽限期（秒） |
 | `ResumeGraceSeconds` | `10` | 睡眠/休眠唤醒后的保护宽限期（秒） |

@@ -14,7 +14,9 @@ A lightweight, event-driven Windows system tray utility that prevents unexpected
   2. **Step-jump guard**: Normal gradual adjustments (e.g., volume key holds) update the remembered safe volume. Sudden single-step jumps (e.g., `34% -> 100%`) are reverted **before** touching the remembered value.
   3. **Grace periods & optional hard ceiling**: Startup, device-change, and system-resume grace windows block abrupt jumps. An optional hard ceiling (default `80%`, one-click unlock in tray) prevents volume from exceeding a safe cap even by accident.
 - **Zero-fader mode as a first-class citizen** — Leaving `SyncedStrips` and `SyncedBuses` empty keeps pure spike protection active without touching any Voicemeeter fader.
-- **Built-in `audiodg.exe` anti-crackle guard** — Enabled by default. When running elevated (e.g., via scheduled logon task), automatically pins `audiodg.exe` to a single non-zero logical CPU core (default Core 1) and raises its priority to `High`, eliminating WDM buffer drift/robotic crackling after long uptimes. Automatically re-applies if `audiodg.exe` restarts in the background; degrades gracefully with a single warning when running without admin privileges, and restores defaults if toggled off in the tray menu.
+- **Native bilingual settings UI (English / 简体中文)** — Double-click the tray icon or launch the desktop shortcut while running in the background to open the clean settings window. Automatically follows your Windows display language (`auto`), or switch manually between `English` and `简体中文`.
+- **Guaranteed startup volume restore** — Both `RememberVolume` and `ApplyInitialVolumeOnStartup` are enabled by default, ensuring every launch restores your last saved volume level even if Windows drifted slightly below the step-jump threshold.
+- **Built-in `audiodg.exe` anti-crackle guard** — Enabled by default. When running elevated (e.g., via scheduled logon task), automatically pins `audiodg.exe` to a single non-zero logical CPU core (default Core 2, avoiding physical Core 0 and its hyper-threading sibling) and raises its priority to `High`, eliminating WDM buffer drift/robotic crackling after long uptimes. Automatically re-applies if `audiodg.exe` restarts in the background; degrades gracefully with a single warning when running without admin privileges, and restores defaults if toggled off in the tray menu.
 - **Native power event handling** — Listens to `WM_POWERBROADCAST` directly (locale-independent on non-English Windows) with resume debouncing.
 - **Safe Voicemeeter lifecycle** — Waits asynchronously for Voicemeeter and `VoicemeeterRemote64.dll` to come online without delaying WASAPI protection, runs an optional single engine restart on launch, and monitors health every 8 seconds.
 - **Zero modification to Voicemeeter XML** — Never edits your Voicemeeter configuration files.
@@ -44,7 +46,9 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 
 ### CLI Options
 
-- `--self-test` — Prints a JSON diagnostic report (default output device, volume/mute, Voicemeeter DLL detection and login status, config path) and exits.
+- `--settings` — Opens the settings window on startup (or wakes the already-running instance's settings window).
+- `--silent` — Keeps startup silent in the tray (default behavior when launching the first instance).
+- `--self-test` — Prints a JSON diagnostic report (default output device, volume/mute, Voicemeeter DLL detection and login status, `audiodg` guard state, config path) and exits.
 - `--migrate-legacy <path-to-old-settings.json>` — Imports legacy settings into `config.json` and exits.
 - `--config <custom-config-path>` — Uses an alternate `config.json` path.
 
@@ -59,10 +63,12 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 | `EnableHardCeiling` | `true` | Enable hard volume ceiling (toggle or temporarily unlock via tray menu) |
 | `HardCeilingPercent` | `80` | Maximum allowed volume (%) when hard ceiling is enabled |
 | `EnableAudiodgCrackleFix` | `true` | Pin `audiodg.exe` to one CPU core + High priority (requires admin; degrades gracefully) |
-| `AudiodgCpuCoreIndex` | `1` | 0-based logical core index for `audiodg.exe` (default `1` avoids Core 0 interrupts) |
+| `AudiodgCpuCoreIndex` | `2` | 0-based logical core index for `audiodg.exe` (default `2` avoids physical Core 0 and its hyper-threading sibling) |
 | `AudiodgHighPriority` | `true` | Raise `audiodg.exe` priority class to `High` when anti-crackle guard is active |
 | `InitialVolumePercent` | `40` | Fallback safe volume (%) before a user level is recorded |
 | `RememberVolume` | `true` | Persist last safe volume across restarts in `state.json` |
+| `ApplyInitialVolumeOnStartup` | `true` | Force-restore the remembered/initial safe volume on every launch |
+| `Language` | `"auto"` | UI language: `"auto"` (follow Windows display language), `"en-US"`, or `"zh-CN"` |
 | `StartupGraceSeconds` | `10` | Grace window after launch/engine restart |
 | `DeviceChangeGraceSeconds` | `8` | Grace window after default output device changes |
 | `ResumeGraceSeconds` | `10` | Grace window after waking from sleep/hibernation |

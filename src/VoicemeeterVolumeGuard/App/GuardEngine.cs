@@ -107,6 +107,9 @@ internal sealed class GuardEngine : IDisposable
     public void RequestSetHardCeilingPreset(int percent) => Enqueue(new GuardWorkItem(GuardWorkKind.SetHardCeilingPreset, IntValue: percent));
     public void RequestToggleCeilingUnlocked() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleCeilingUnlocked));
     public void RequestToggleAudiodgCrackleFix() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleAudiodgCrackleFix));
+    public void RequestToggleRememberAndRestoreVolume() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleRememberAndRestoreVolume));
+    public void RequestSetLanguage(string language) => Enqueue(new GuardWorkItem(GuardWorkKind.SetLanguage, StringValue: language));
+    public void RequestSaveFullConfig(GuardConfig updatedConfig) => Enqueue(new GuardWorkItem(GuardWorkKind.SaveFullConfig, ConfigPayload: updatedConfig.Clone()));
     public void RequestReloadConfig() => Enqueue(new GuardWorkItem(GuardWorkKind.ReloadConfig));
     public void RequestImportLegacyConfig(string filePath) => Enqueue(new GuardWorkItem(GuardWorkKind.ImportLegacyConfig, StringValue: filePath));
 
@@ -140,7 +143,10 @@ internal sealed class GuardEngine : IDisposable
             HasFaderSyncTargets: _config.HasFaderSyncTargets,
             EnableAudiodgCrackleFix: _config.EnableAudiodgCrackleFix,
             AudiodgCpuCoreIndex: _config.AudiodgCpuCoreIndex,
-            AudiodgState: _audiodgState);
+            AudiodgState: _audiodgState,
+            RememberVolume: _config.RememberVolume,
+            ApplyInitialVolumeOnStartup: _config.ApplyInitialVolumeOnStartup,
+            Language: _config.Language);
     }
 
     private void WorkerMain()
@@ -347,6 +353,21 @@ internal sealed class GuardEngine : IDisposable
                 ApplyAudiodgCrackleFixUpdate(!_config.EnableAudiodgCrackleFix);
                 break;
 
+            case GuardWorkKind.ToggleRememberAndRestoreVolume:
+                ApplyRememberAndRestoreUpdate(!(_config.RememberVolume && _config.ApplyInitialVolumeOnStartup));
+                break;
+
+            case GuardWorkKind.SetLanguage:
+                ApplyLanguageUpdate(item.StringValue);
+                break;
+
+            case GuardWorkKind.SaveFullConfig:
+                if (item.ConfigPayload is not null)
+                {
+                    ApplyFullConfigUpdate(item.ConfigPayload);
+                }
+                break;
+
             case GuardWorkKind.ReloadConfig:
                 HandleReloadConfig();
                 break;
@@ -414,6 +435,83 @@ internal sealed class GuardEngine : IDisposable
         }
         _audiodgState = _audiodg.EnsureOptimized(_config);
         _logger.Info($"audiodg anti-crackle toggled: enabled={enabled}, state={_audiodgState}");
+        PublishStatus();
+    }
+
+    private void ApplyRememberAndRestoreUpdate(bool enabled)
+    {
+        var updated = _config.Clone();
+        updated.RememberVolume = enabled;
+        updated.ApplyInitialVolumeOnStartup = enabled;
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json for remember/restore change", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        var persist = _sm.UpdateConfig(_config);
+        if (persist.HasValue)
+        {
+            MarkStateDirty(persist.Value);
+        }
+        _logger.Info($"Remember & restore on startup toggled: enabled={enabled}");
+        PublishStatus();
+    }
+
+    private void ApplyLanguageUpdate(string? language)
+    {
+        var updated = _config.Clone();
+        updated.Language = GuardConfig.NormalizeLanguage(language);
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json for language change", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        _logger.Info($"UI language updated: {updated.Language}");
+        PublishStatus();
+    }
+
+    private void ApplyFullConfigUpdate(GuardConfig incoming)
+    {
+        var updated = incoming.Clone();
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json from settings window", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        var persist = _sm.UpdateConfig(_config);
+        if (persist.HasValue)
+        {
+            MarkStateDirty(persist.Value);
+        }
+        _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
+        _audiodg.ResetAccessDeniedFlag();
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), Lang={_config.Language}");
+        ReevaluateCurrentVolume();
         PublishStatus();
     }
 
@@ -660,7 +758,8 @@ internal sealed class GuardEngine : IDisposable
                 }
                 else if (_config.HasFaderSyncTargets)
                 {
-                    _vm.SyncFaders(_currentVolumePercent, _currentMuted, _config);
+                    var safeVol = _pendingDeferredRecheck ? _sm.LastSafeVolumePercent : _currentVolumePercent;
+                    _vm.SyncFaders(safeVol, _currentMuted, _config);
                 }
                 return;
             }
@@ -744,6 +843,8 @@ internal sealed class GuardEngine : IDisposable
                     else
                     {
                         allowFaderSync = false;
+                        // Retry on subsequent maintenance tick even before backoff threshold is reached.
+                        _pendingDeferredRecheck = true;
                         if (invalidated)
                         {
                             _logger.Warn("Endpoint invalidated during revert; queuing rebind.");

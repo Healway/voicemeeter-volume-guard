@@ -1,3 +1,5 @@
+using VoicemeeterVolumeGuard.Core.Config;
+
 namespace VoicemeeterVolumeGuard.App;
 
 internal enum GuardWorkKind
@@ -13,6 +15,9 @@ internal enum GuardWorkKind
     SetHardCeilingPreset,
     ToggleCeilingUnlocked,
     ToggleAudiodgCrackleFix,
+    ToggleRememberAndRestoreVolume,
+    SetLanguage,
+    SaveFullConfig,
     ReloadConfig,
     ImportLegacyConfig,
     Shutdown
@@ -34,7 +39,8 @@ internal readonly record struct GuardWorkItem(
     bool IsMuted = false,
     Guid EventContext = default,
     string? StringValue = null,
-    int IntValue = 0);
+    int IntValue = 0,
+    GuardConfig? ConfigPayload = null);
 
 public sealed record GuardStatusSnapshot(
     bool IsPaused,
@@ -53,4 +59,7 @@ public sealed record GuardStatusSnapshot(
     bool HasFaderSyncTargets,
     bool EnableAudiodgCrackleFix,
     int AudiodgCpuCoreIndex,
-    AudiodgGuardState AudiodgState);
+    AudiodgGuardState AudiodgState,
+    bool RememberVolume,
+    bool ApplyInitialVolumeOnStartup,
+    string Language);

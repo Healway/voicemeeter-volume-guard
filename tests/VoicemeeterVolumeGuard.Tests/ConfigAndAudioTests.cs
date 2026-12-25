@@ -156,7 +156,8 @@ public sealed class ConfigAndAudioTests
     public void AudiodgAffinityHelper_HandlesSingleCore28CoreAnd64CoreMasks()
     {
         Assert.Equal((nint)0x1, AudiodgAffinityHelper.CalculateSingleCoreMask(1, processorCount: 1));
-        Assert.Equal((nint)0x2, AudiodgAffinityHelper.CalculateSingleCoreMask(1, processorCount: 28));
+        Assert.Equal((nint)0x2, AudiodgAffinityHelper.CalculateSingleCoreMask(2, processorCount: 2));
+        Assert.Equal((nint)0x4, AudiodgAffinityHelper.CalculateSingleCoreMask(2, processorCount: 28));
         Assert.Equal((nint)(1L << 27), AudiodgAffinityHelper.CalculateSingleCoreMask(99, processorCount: 28));
         Assert.Equal(unchecked((nint)long.MinValue), AudiodgAffinityHelper.CalculateSingleCoreMask(63, processorCount: 64));
 
@@ -167,6 +168,7 @@ public sealed class ConfigAndAudioTests
         Assert.Equal(1, AudiodgAffinityHelper.CoreIndexFromLegacyMask(2));
         Assert.Equal(0, AudiodgAffinityHelper.CoreIndexFromLegacyMask(1));
         Assert.Equal(63, AudiodgAffinityHelper.CoreIndexFromLegacyMask(long.MinValue));
+        Assert.Equal(2, AudiodgAffinityHelper.CoreIndexFromLegacyMask(0));
         Assert.Equal(1, AudiodgAffinityHelper.CoreIndexFromLegacyMask(0, defaultCoreIndex: 1));
     }
 
@@ -194,5 +196,30 @@ public sealed class ConfigAndAudioTests
         Assert.False(strictLegacy.EnableAudiodgCrackleFix);
         Assert.Equal(1, strictLegacy.AudiodgCpuCoreIndex);
         Assert.True(strictLegacy.AudiodgHighPriority);
+    }
+
+    [Fact]
+    public void GuardConfig_DefaultsRestoreVolumeOnStartupAndNormalizesLanguage()
+    {
+        var cfg = new GuardConfig();
+        Assert.True(cfg.RememberVolume);
+        Assert.True(cfg.ApplyInitialVolumeOnStartup);
+        Assert.Equal("auto", cfg.Language);
+
+        cfg.Language = "zh";
+        cfg.Normalize();
+        Assert.Equal("zh-CN", cfg.Language);
+
+        cfg.Language = "EN-gb";
+        cfg.Normalize();
+        Assert.Equal("en-US", cfg.Language);
+
+        cfg.Language = "fr-FR";
+        cfg.Normalize();
+        Assert.Equal("auto", cfg.Language);
+
+        var cloned = cfg.Clone();
+        Assert.Equal(cfg.Language, cloned.Language);
+        Assert.Equal(cfg.ApplyInitialVolumeOnStartup, cloned.ApplyInitialVolumeOnStartup);
     }
 }

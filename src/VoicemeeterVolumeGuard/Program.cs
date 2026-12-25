@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using VoicemeeterVolumeGuard.App;
@@ -13,6 +15,7 @@ namespace VoicemeeterVolumeGuard;
 internal static class Program
 {
     private const string SingleInstanceMutexName = @"Local\VoicemeeterVolumeGuard_SingleInstance";
+    private const string ShowSettingsEventName = @"Local\VoicemeeterVolumeGuard_ShowSettings";
 
     [DllImport("kernel32.dll")]
     private static extern bool AttachConsole(int dwProcessId);
@@ -25,6 +28,8 @@ internal static class Program
         string? customConfigPath = null;
         string? migrateLegacyPath = null;
         var selfTest = false;
+        var silent = false;
+        var openSettings = false;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -32,6 +37,12 @@ internal static class Program
             {
                 case "--self-test":
                     selfTest = true;
+                    break;
+                case "--silent":
+                    silent = true;
+                    break;
+                case "--settings":
+                    openSettings = true;
                     break;
                 case "--config" when i + 1 < args.Length:
                     customConfigPath = args[++i];
@@ -61,14 +72,106 @@ internal static class Program
         using var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
         {
-            logger.Info("Another instance of VoicemeeterVolumeGuard is already running; exiting.");
+            if (!silent)
+            {
+                TrySignalExistingInstanceToShowSettings();
+            }
             return 0;
         }
 
+        using var showEvent = CreateShowSettingsEvent(logger);
+        using var stopWakeListener = new ManualResetEventSlim(false);
+
         ApplicationConfiguration.Initialize();
         var engine = new GuardEngine(configStore, logger);
-        Application.Run(new TrayApplicationContext(engine));
+        var tray = new TrayApplicationContext(engine);
+
+        Thread? wakeThread = null;
+        if (showEvent is not null)
+        {
+            wakeThread = new Thread(() =>
+            {
+                try
+                {
+                    WaitHandle[] handles = [stopWakeListener.WaitHandle, showEvent];
+                    while (WaitHandle.WaitAny(handles) == 1)
+                    {
+                        tray.ShowSettingsFromExternalSignal();
+                    }
+                }
+                catch
+                {
+                    // Ignore handle disposal races during shutdown.
+                }
+            })
+            {
+                Name = "VMVolumeGuardWakeListener",
+                IsBackground = true
+            };
+            wakeThread.Start();
+        }
+
+        if (openSettings)
+        {
+            tray.ShowSettingsFromExternalSignal();
+        }
+
+        try
+        {
+            Application.Run(tray);
+        }
+        finally
+        {
+            stopWakeListener.Set();
+            wakeThread?.Join(TimeSpan.FromSeconds(2));
+        }
         return 0;
+    }
+
+    private static EventWaitHandle? CreateShowSettingsEvent(RotatingFileLogger logger)
+    {
+        try
+        {
+            var security = new EventWaitHandleSecurity();
+            var currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is not null)
+            {
+                security.AddAccessRule(new EventWaitHandleAccessRule(
+                    currentUser,
+                    EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
+                    AccessControlType.Allow));
+            }
+
+            return EventWaitHandleAcl.Create(
+                initialState: false,
+                mode: EventResetMode.AutoReset,
+                name: ShowSettingsEventName,
+                createdNew: out _,
+                eventSecurity: security);
+        }
+        catch (Exception ex)
+        {
+            logger.Warn($"Failed to create cross-elevation wake event: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static void TrySignalExistingInstanceToShowSettings()
+    {
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(ShowSettingsEventName, out var existing))
+            {
+                using (existing)
+                {
+                    existing.Set();
+                }
+            }
+        }
+        catch
+        {
+            // Silently exit if existing instance cannot be signaled.
+        }
     }
 
     private static int RunMigrateLegacy(string legacyPath, ConfigStore store)
@@ -87,6 +190,8 @@ internal static class Program
                 configPath = store.ConfigPath,
                 initialVolumePercent = migrated.InitialVolumePercent,
                 rememberVolume = migrated.RememberVolume,
+                applyInitialVolumeOnStartup = migrated.ApplyInitialVolumeOnStartup,
+                language = migrated.Language,
                 enableSpikeGuard = migrated.EnableSpikeGuard,
                 enableHardCeiling = migrated.EnableHardCeiling,
                 hardCeilingPercent = migrated.HardCeilingPercent,
@@ -180,7 +285,10 @@ internal static class Program
                 voicemeeterType = vmType,
                 enableAudiodgCrackleFix = config.EnableAudiodgCrackleFix,
                 audiodgCpuCoreIndex = config.AudiodgCpuCoreIndex,
-                audiodgState = audiodgState.ToString()
+                audiodgState = audiodgState.ToString(),
+                rememberVolume = config.RememberVolume,
+                applyInitialVolumeOnStartup = config.ApplyInitialVolumeOnStartup,
+                language = config.Language
             };
 
             Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));

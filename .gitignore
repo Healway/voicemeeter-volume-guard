@@ -3,6 +3,7 @@ bin/
 obj/
 dist/
 dist-lite/
+dist-staging/
 publish/
 out/
 
