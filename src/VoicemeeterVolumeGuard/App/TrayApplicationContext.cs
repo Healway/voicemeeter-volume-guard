@@ -319,8 +319,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             vmText);
 
         var devLabel = string.IsNullOrWhiteSpace(s.DeviceName) ? ui.NoDevice : s.DeviceName;
+        var safeDevLabel = devLabel.Replace("&", "&&");
         var guardLabel = s.DeviceGuarded ? ui.GuardedLabel : ui.IgnoredLabel;
-        _deviceItem.Text = $"{devLabel} ({guardLabel})";
+        _deviceItem.Text = $"{safeDevLabel} ({guardLabel})";
 
         _pauseItem.Checked = s.IsPaused;
         _rememberRestoreItem.Checked = s.RememberVolume && s.ApplyInitialVolumeOnStartup;

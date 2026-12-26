@@ -45,8 +45,13 @@ internal sealed class SettingsForm : Form
     private readonly Button _btnClose;
     private readonly Label _lblSavedFeedback;
 
+    private static readonly Size BaseClientSize = new(770, 565);
+
     private bool _suppressLanguageEvent;
     private Font? _ownedFont;
+    private readonly Icon? _ownedIcon;
+    private readonly Panel _scrollHost;
+    private readonly TableLayoutPanel _root;
 
     public SettingsForm(
         GuardConfig config,
@@ -64,14 +69,25 @@ internal sealed class SettingsForm : Form
         _onOpenLogs = onOpenLogs;
         _onLanguageChanged = onLanguageChanged;
 
+        SuspendLayout();
+
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        Icon = appIcon;
-        ClientSize = new Size(650, 560);
+        _ownedIcon = (Icon)appIcon.Clone();
+        Icon = _ownedIcon;
+        ClientSize = BaseClientSize;
         Padding = new Padding(12);
+
+        _scrollHost = new Panel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = false
+        };
+        Controls.Add(_scrollHost);
 
         var root = new TableLayoutPanel
         {
@@ -79,11 +95,12 @@ internal sealed class SettingsForm : Form
             ColumnCount = 1,
             RowCount = 4
         };
+        _root = root;
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        Controls.Add(root);
+        _scrollHost.Controls.Add(root);
 
         // 1. Live status group
         _statusGroup = new GroupBox
@@ -96,7 +113,8 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            MaximumSize = new Size(600, 0),
+            UseMnemonic = false,
+            MaximumSize = new Size(710, 0),
             Margin = new Padding(0, 2, 0, 2)
         };
         _statusGroup.Controls.Add(_statusLabel);
@@ -245,9 +263,71 @@ internal sealed class SettingsForm : Form
         _btnSave.Click += (_, _) => SaveCurrentSettings();
         _btnClose.Click += (_, _) => Close();
 
+        ResumeLayout(false);
+        PerformLayout();
+
         LoadConfigIntoControls(_workingConfig);
         ApplyLanguage(_workingConfig.Language);
         UpdateStatus(_latestSnapshot);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        AdjustLayoutForCurrentDpi();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        AdjustLayoutForCurrentDpi();
+    }
+
+    private void AdjustLayoutForCurrentDpi()
+    {
+        // Never force premature Handle creation during constructor initialization.
+        if (!IsHandleCreated) return;
+
+        var scale = Math.Max(0.5f, DeviceDpi / 96f);
+        var desiredClientW = (int)Math.Round(BaseClientSize.Width * scale);
+        var desiredClientH = (int)Math.Round(BaseClientSize.Height * scale);
+        var frameW = Math.Max(0, Width - ClientSize.Width);
+        var frameH = Math.Max(0, Height - ClientSize.Height);
+        var desiredOuterW = desiredClientW + frameW;
+        var desiredOuterH = desiredClientH + frameH;
+
+        var work = Screen.FromControl(this).WorkingArea;
+        var maxOuterW = (int)(work.Width * 0.92);
+        var maxOuterH = (int)(work.Height * 0.92);
+        var targetOuterW = Math.Min(desiredOuterW, maxOuterW);
+        var targetOuterH = Math.Min(desiredOuterH, maxOuterH);
+        var clamped = desiredOuterW > maxOuterW || desiredOuterH > maxOuterH;
+
+        if (Width != targetOuterW || Height != targetOuterH)
+        {
+            Size = new Size(targetOuterW, targetOuterH);
+        }
+
+        _scrollHost.AutoScroll = clamped;
+        if (clamped)
+        {
+            var innerW = Math.Max(100, desiredClientW - Padding.Horizontal);
+            var innerH = Math.Max(100, desiredClientH - Padding.Vertical);
+            _root.Dock = DockStyle.None;
+            _root.AutoSize = false;
+            _root.Location = Point.Empty;
+            _root.Size = new Size(innerW, innerH);
+        }
+        else
+        {
+            _root.Dock = DockStyle.Fill;
+        }
+
+        // Compute wrap width strictly after clamping so status text never clips horizontally.
+        var scrollbarMargin = clamped ? SystemInformation.VerticalScrollBarWidth : 0;
+        var effectiveWidth = Math.Min(ClientSize.Width, desiredClientW) - scrollbarMargin;
+        var maxLabelWidth = Math.Max(200, effectiveWidth - Padding.Horizontal - (int)Math.Round(44 * scale));
+        _statusLabel.MaximumSize = new Size(maxLabelWidth, 0);
     }
 
     public void UpdateStatus(GuardStatusSnapshot snapshot)
@@ -367,6 +447,7 @@ internal sealed class SettingsForm : Form
             _suppressLanguageEvent = false;
         }
 
+        AdjustLayoutForCurrentDpi();
         UpdateStatus(_latestSnapshot);
     }
 
@@ -415,6 +496,7 @@ internal sealed class SettingsForm : Form
             _ownedFont = null;
             base.Dispose(disposing);
             prevOwned?.Dispose();
+            _ownedIcon?.Dispose();
             return;
         }
         base.Dispose(disposing);
