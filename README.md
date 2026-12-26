@@ -6,6 +6,12 @@ A lightweight, event-driven Windows system tray utility that prevents unexpected
 
 > Built as a clean-room .NET 8 replacement for the unmaintained Node/pkg-based `voicemeeter-windows-volume` (which suffers from race conditions that remember `100%` before reverting, polling overhead, and Windows locale issues on engine restart).
 
+## Screenshot
+
+![Voicemeeter Volume Guard Settings (English)](./docs/images/settings-en.png)
+
+**Download**: Grab the latest build from [GitHub Releases](https://github.com/Healway/voicemeeter-volume-guard/releases/latest) — choose **`selfcontained`** (~68 MB, zero dependencies) or **`lite`** (~350 KB, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)).
+
 ## Features
 
 - **Event-driven WASAPI monitoring** — Uses `IAudioEndpointVolumeCallback` + `IMMNotificationClient` instead of 100 ms polling. All callbacks enqueue onto a single dedicated worker thread to prevent COM re-entrancy deadlocks.
@@ -38,7 +44,7 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -p:EnableCompressionInSingleFile=true -p:DebugType=none -o dist
 
-# Framework-dependent single-file (~275 KB, requires .NET 8 Desktop Runtime)
+# Framework-dependent single-file (~350 KB, requires .NET 8 Desktop Runtime)
 dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
   -c Release -r win-x64 --self-contained false `
   -p:PublishSingleFile=true -p:DebugType=none -o dist-lite

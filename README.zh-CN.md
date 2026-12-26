@@ -6,6 +6,12 @@
 
 > 本项目是从零编写的 .NET 8 轻量替代品，用于解决已停更的 Node/pkg 版 `voicemeeter-windows-volume` 体积臃肿、先记 `100%` 再回滚的竞态 Bug、100ms 轮询抖动及中文系统唤醒重启兼容问题。
 
+## 界面预览
+
+![Voicemeeter Volume Guard 设置界面（简体中文）](./docs/images/settings-zh-cn.png)
+
+**下载使用**：前往 [GitHub Releases](https://github.com/Healway/voicemeeter-volume-guard/releases/latest) 获取最新版 — **`selfcontained`**（约 68 MB，开箱即用免装运行时）或 **`lite`**（约 350 KB，需预装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)）。
+
 ## 核心特性
 
 - **纯事件驱动 WASAPI 监听**：采用 `IAudioEndpointVolumeCallback` + `IMMNotificationClient` 取代 100ms 轮询；回调线程仅向队列投递事件，由单一专用工作线程串行执行所有 COM 与 Voicemeeter DLL 调用，彻底杜绝回调重入死锁。
@@ -38,7 +44,7 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -p:EnableCompressionInSingleFile=true -p:DebugType=none -o dist
 
-# 轻量框架依赖单文件版（约 275 KB，需预装 .NET 8 Desktop Runtime）
+# 轻量框架依赖单文件版（约 350 KB，需预装 .NET 8 Desktop Runtime）
 dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
   -c Release -r win-x64 --self-contained false `
   -p:PublishSingleFile=true -p:DebugType=none -o dist-lite
