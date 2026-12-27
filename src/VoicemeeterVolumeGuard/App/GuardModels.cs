@@ -6,7 +6,9 @@ internal enum GuardWorkKind
 {
     VolumeChanged,
     DefaultDeviceChanged,
+    AudioDeviceReconnected,
     SystemResume,
+    DisplayWake,
     HealthTick,
     ManualRestartEngine,
     PostRestartRecheck,

@@ -1,5 +1,6 @@
 using VoicemeeterVolumeGuard.Core.Audio;
 using VoicemeeterVolumeGuard.Core.Config;
+using VoicemeeterVolumeGuard.Core.Logging;
 using Xunit;
 
 namespace VoicemeeterVolumeGuard.Tests;
@@ -221,5 +222,50 @@ public sealed class ConfigAndAudioTests
         var cloned = cfg.Clone();
         Assert.Equal(cfg.Language, cloned.Language);
         Assert.Equal(cfg.ApplyInitialVolumeOnStartup, cloned.ApplyInitialVolumeOnStartup);
+        Assert.True(cfg.RestartAudioEngineOnDisplayWake);
+        Assert.True(cfg.RestartAudioEngineOnAudioDeviceReconnect);
+        Assert.Equal(cfg.RestartAudioEngineOnDisplayWake, cloned.RestartAudioEngineOnDisplayWake);
+        Assert.Equal(cfg.RestartAudioEngineOnAudioDeviceReconnect, cloned.RestartAudioEngineOnAudioDeviceReconnect);
+    }
+
+    [Fact]
+    public void SpikeLogAggregator_AggregatesRepeatsAndFlushesSummaries()
+    {
+        var agg = new SpikeLogAggregator(windowSeconds: 60);
+
+        var (s1, m1) = agg.Record("k1", "Spike 24% -> 100%", 0);
+        Assert.Null(s1);
+        Assert.Equal("Spike 24% -> 100%", m1);
+
+        var (s2, m2) = agg.Record("k1", "Spike 24% -> 100%", 5_000);
+        Assert.Null(s2);
+        Assert.Null(m2);
+
+        var (s3, m3) = agg.Record("k1", "Spike 24% -> 100%", 10_000);
+        Assert.Null(s3);
+        Assert.Null(m3);
+
+        // Before 60s window expires, non-forced flush returns null.
+        Assert.Null(agg.FlushIfDue(30_000, force: false));
+
+        // After 60s window expires, next identical record emits summary + current message.
+        var (s4, m4) = agg.Record("k1", "Spike 24% -> 100%", 61_000);
+        Assert.NotNull(s4);
+        Assert.Contains("repeated 2 more times", s4);
+        Assert.Equal("Spike 24% -> 100%", m4);
+
+        // Key change immediately flushes previous key's pending summary.
+        var _ = agg.Record("k1", "Spike 24% -> 100%", 65_000);
+        var (s5, m5) = agg.Record("k2", "Spike 40% -> 100%", 66_000);
+        Assert.NotNull(s5);
+        Assert.Contains("repeated 1 more times", s5);
+        Assert.Equal("Spike 40% -> 100%", m5);
+
+        // Force flush on shutdown emits remaining count.
+        _ = agg.Record("k2", "Spike 40% -> 100%", 70_000);
+        var finalSummary = agg.FlushIfDue(71_000, force: true);
+        Assert.NotNull(finalSummary);
+        Assert.Contains("repeated 1 more times", finalSummary);
+        Assert.Null(agg.FlushIfDue(72_000, force: true));
     }
 }

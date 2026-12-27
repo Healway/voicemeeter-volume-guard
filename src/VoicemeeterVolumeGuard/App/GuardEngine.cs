@@ -29,15 +29,22 @@ internal sealed class GuardEngine : IDisposable
     private WasapiVolumeMonitor? _wasapi;
     private VoicemeeterRemoteClient? _vm;
     private readonly AudiodgOptimizer _audiodg;
+    private readonly SpikeLogAggregator _spikeLogAggregator = new(windowSeconds: 60);
     private AudiodgGuardState _audiodgState = AudiodgGuardState.Disabled;
     private Thread? _workerThread;
     private System.Threading.Timer? _healthTimer;
+
+    private const long AutoRestartDebounceMs = 2500;
+    private const long AutoRestartCooldownMs = 15_000;
 
     private bool _vmLaunchHandled;
     private bool _vmProcessSeen;
     private long _vmStartupBufferUntilTickMs;
     private long _vmWaitDeadlineTickMs;
     private long _nextRevertAllowedTickMs;
+    private long _lastEngineRestartTickMs = long.MinValue / 2;
+    private long _pendingAutoRestartAtTickMs;
+    private string? _pendingAutoRestartReason;
     private bool _pendingDeferredRecheck;
     private bool _lastReportedNoDevice;
 
@@ -101,6 +108,7 @@ internal sealed class GuardEngine : IDisposable
     }
 
     public void NotifySystemResume() => Enqueue(new GuardWorkItem(GuardWorkKind.SystemResume));
+    public void NotifyDisplayWake() => Enqueue(new GuardWorkItem(GuardWorkKind.DisplayWake));
     public void RequestManualRestartEngine() => Enqueue(new GuardWorkItem(GuardWorkKind.ManualRestartEngine));
     public void RequestTogglePaused() => Enqueue(new GuardWorkItem(GuardWorkKind.TogglePaused));
     public void RequestToggleHardCeiling() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleHardCeiling));
@@ -164,6 +172,10 @@ internal sealed class GuardEngine : IDisposable
                 onDefaultDeviceChanged: devId =>
                 {
                     Enqueue(new GuardWorkItem(GuardWorkKind.DefaultDeviceChanged, StringValue: devId));
+                },
+                onAudioDeviceReconnected: devId =>
+                {
+                    Enqueue(new GuardWorkItem(GuardWorkKind.AudioDeviceReconnected, StringValue: devId));
                 });
 
             _vm = new VoicemeeterRemoteClient(_logger);
@@ -233,6 +245,11 @@ internal sealed class GuardEngine : IDisposable
         }
         finally
         {
+            var pendingSummary = _spikeLogAggregator.FlushIfDue(Environment.TickCount64, force: true);
+            if (!string.IsNullOrEmpty(pendingSummary))
+            {
+                _logger.Warn(pendingSummary);
+            }
             FlushDirtyStateIfDue(force: true);
             _vm?.Dispose();
             _wasapi?.Dispose();
@@ -242,15 +259,45 @@ internal sealed class GuardEngine : IDisposable
 
     private void RunPeriodicMaintenance()
     {
+        var nowTick = Environment.TickCount64;
         FlushDirtyStateIfDue(force: false);
 
-        if (_pendingDeferredRecheck && Environment.TickCount64 >= _nextRevertAllowedTickMs)
+        var spikeSummary = _spikeLogAggregator.FlushIfDue(nowTick, force: false);
+        if (!string.IsNullOrEmpty(spikeSummary))
+        {
+            _logger.Warn(spikeSummary);
+        }
+
+        if (_pendingAutoRestartAtTickMs > 0 && nowTick >= _pendingAutoRestartAtTickMs)
+        {
+            var reason = _pendingAutoRestartReason ?? "auto";
+            _pendingAutoRestartAtTickMs = 0;
+            _pendingAutoRestartReason = null;
+            if (nowTick - _lastEngineRestartTickMs >= AutoRestartCooldownMs)
+            {
+                try
+                {
+                    PerformEngineRestartWithRecheck(reason);
+                    PublishStatus();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Deferred auto engine restart ({reason}) failed", ex);
+                }
+            }
+            else
+            {
+                _logger.Info($"Skipping auto engine restart ({reason}): within {AutoRestartCooldownMs / 1000}s cooldown.");
+            }
+        }
+
+        if (_pendingDeferredRecheck && nowTick >= _nextRevertAllowedTickMs)
         {
             _pendingDeferredRecheck = false;
             try { ReevaluateCurrentVolume(); } catch (Exception ex) { _logger.Error("Deferred recheck failed", ex); }
         }
 
-        if (!_vmLaunchHandled && _vmProcessSeen && _vmStartupBufferUntilTickMs > 0 && Environment.TickCount64 >= _vmStartupBufferUntilTickMs)
+        if (!_vmLaunchHandled && _vmProcessSeen && _vmStartupBufferUntilTickMs > 0 && nowTick >= _vmStartupBufferUntilTickMs)
         {
             _vmStartupBufferUntilTickMs = 0;
             try { TryHandleVoicemeeterStartupAndHealth(isStartupAttempt: false); } catch (Exception ex) { _logger.Error("Buffered Voicemeeter startup failed", ex); }
@@ -299,8 +346,16 @@ internal sealed class GuardEngine : IDisposable
                 HandleDefaultDeviceChanged();
                 break;
 
+            case GuardWorkKind.AudioDeviceReconnected:
+                HandleAudioDeviceReconnected(item.StringValue);
+                break;
+
             case GuardWorkKind.SystemResume:
                 HandleSystemResume();
+                break;
+
+            case GuardWorkKind.DisplayWake:
+                HandleDisplayWake();
                 break;
 
             case GuardWorkKind.HealthTick:
@@ -510,7 +565,7 @@ internal sealed class GuardEngine : IDisposable
         _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
         _audiodg.ResetAccessDeniedFlag();
         _audiodgState = _audiodg.EnsureOptimized(_config);
-        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), Lang={_config.Language}");
+        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), DisplayWakeRestart={_config.RestartAudioEngineOnDisplayWake}, DeviceReconnectRestart={_config.RestartAudioEngineOnAudioDeviceReconnect}, Lang={_config.Language}");
         ReevaluateCurrentVolume();
         PublishStatus();
     }
@@ -775,9 +830,62 @@ internal sealed class GuardEngine : IDisposable
         _ = _vm.EnsureConnected();
     }
 
+    private void HandleDisplayWake()
+    {
+        _logger.Info("Display power state changed: OFF -> ON.");
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        if (_config.RestartAudioEngineOnDisplayWake)
+        {
+            ScheduleDebouncedAutoRestart("display-wake");
+        }
+        PublishStatus();
+    }
+
+    private void HandleAudioDeviceReconnected(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId) || _wasapi is null) return;
+        var name = _wasapi.TryGetRenderDeviceFriendlyName(deviceId);
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        // Ignore blacklisted system proxy devices and Voicemeeter's own virtual endpoints to avoid restart loops.
+        if (name.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Voicemeeter", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        if (_config.DeviceBlacklist.Any(b => !string.IsNullOrWhiteSpace(b) && name.Contains(b, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        _logger.Info($"Playback audio device reconnected: '{name}'.");
+        _audiodgState = _audiodg.EnsureOptimized(_config);
+        if (_config.RestartAudioEngineOnAudioDeviceReconnect)
+        {
+            ScheduleDebouncedAutoRestart($"device-reconnect({name})");
+        }
+        PublishStatus();
+    }
+
+    private void ScheduleDebouncedAutoRestart(string reason)
+    {
+        if (!_vmLaunchHandled || _vm is null || !_vm.IsConnected) return;
+        var nowTick = Environment.TickCount64;
+        if (nowTick - _lastEngineRestartTickMs < AutoRestartCooldownMs)
+        {
+            _logger.Info($"Skipping auto engine restart ({reason}): within {AutoRestartCooldownMs / 1000}s cooldown.");
+            return;
+        }
+
+        _pendingAutoRestartReason = reason;
+        _pendingAutoRestartAtTickMs = nowTick + AutoRestartDebounceMs;
+        _logger.Info($"Queued Voicemeeter audio engine restart ({reason}) in {AutoRestartDebounceMs}ms.");
+    }
+
     private void PerformEngineRestartWithRecheck(string reason)
     {
         if (_vm is null) return;
+        _lastEngineRestartTickMs = Environment.TickCount64;
         _logger.Info($"Triggering Voicemeeter audio engine restart ({reason}).");
         _ = _vm.RestartAudioEngine();
         ScheduleDelayedRecheck(TimeSpan.FromSeconds(2));
@@ -812,8 +920,17 @@ internal sealed class GuardEngine : IDisposable
 
         if (!string.IsNullOrEmpty(decision.LogMessage))
         {
-            if (decision.BlockedSpike) _logger.Warn(decision.LogMessage);
-            else _logger.Info(decision.LogMessage);
+            if (decision.BlockedSpike)
+            {
+                var aggKey = $"{decision.LogMessage}|{_currentDeviceId}";
+                var (summary, msg) = _spikeLogAggregator.Record(aggKey, decision.LogMessage, Environment.TickCount64);
+                if (!string.IsNullOrEmpty(summary)) _logger.Warn(summary);
+                if (!string.IsNullOrEmpty(msg)) _logger.Warn(msg);
+            }
+            else
+            {
+                _logger.Info(decision.LogMessage);
+            }
         }
 
         var effectivePercent = observedPercent;

@@ -164,7 +164,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _engine.StatusChanged += OnStatusChanged;
         _engine.LegacyImportCompleted += OnLegacyImportCompleted;
-        _powerWindow = new PowerEventWindow(() => _engine.NotifySystemResume());
+        _powerWindow = new PowerEventWindow(
+            onResume: () => _engine.NotifySystemResume(),
+            onDisplayWake: () => _engine.NotifyDisplayWake(),
+            onWarning: msg => _engine.Logger.Warn(msg));
 
         ApplyLanguageTexts(_activeLanguage);
         ApplySnapshotToUi(_engine.LatestStatus);

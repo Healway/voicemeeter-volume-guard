@@ -32,6 +32,8 @@ public sealed class GuardConfig
     public bool RestartAudioEngineOnAppLaunch { get; set; } = true;
     public bool RestartAudioEngineOnResume { get; set; } = false;
     public bool RestartAudioEngineOnDeviceChange { get; set; } = false;
+    public bool RestartAudioEngineOnDisplayWake { get; set; } = true;
+    public bool RestartAudioEngineOnAudioDeviceReconnect { get; set; } = true;
 
     public int VoicemeeterWaitTimeoutSeconds { get; set; } = 60;
     public int StartupBufferSeconds { get; set; } = 3;
@@ -123,6 +125,8 @@ public sealed class GuardConfig
             RestartAudioEngineOnAppLaunch = RestartAudioEngineOnAppLaunch,
             RestartAudioEngineOnResume = RestartAudioEngineOnResume,
             RestartAudioEngineOnDeviceChange = RestartAudioEngineOnDeviceChange,
+            RestartAudioEngineOnDisplayWake = RestartAudioEngineOnDisplayWake,
+            RestartAudioEngineOnAudioDeviceReconnect = RestartAudioEngineOnAudioDeviceReconnect,
             VoicemeeterWaitTimeoutSeconds = VoicemeeterWaitTimeoutSeconds,
             StartupBufferSeconds = StartupBufferSeconds,
             HealthCheckIntervalSeconds = HealthCheckIntervalSeconds,

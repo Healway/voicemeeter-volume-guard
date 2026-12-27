@@ -10,7 +10,7 @@
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>VoicemeeterVolumeGuard</AssemblyName>
     <RootNamespace>VoicemeeterVolumeGuard</RootNamespace>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Product>Voicemeeter Volume Guard</Product>
     <Description>Lightweight event-driven Windows volume spike guard and Voicemeeter sync tray utility.</Description>

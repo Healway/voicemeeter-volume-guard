@@ -21,6 +21,7 @@ internal sealed class WasapiVolumeMonitor : IDisposable
     private readonly RotatingFileLogger _logger;
     private readonly Action<long, int, bool, Guid> _onVolumeChanged;
     private readonly Action<string?> _onDefaultDeviceChanged;
+    private readonly Action<string>? _onAudioDeviceReconnected;
 
     private IMMDeviceEnumerator? _enumerator;
     private IMMNotificationClient? _notificationClient;
@@ -38,11 +39,13 @@ internal sealed class WasapiVolumeMonitor : IDisposable
     public WasapiVolumeMonitor(
         RotatingFileLogger logger,
         Action<long, int, bool, Guid> onVolumeChanged,
-        Action<string?> onDefaultDeviceChanged)
+        Action<string?> onDefaultDeviceChanged,
+        Action<string>? onAudioDeviceReconnected = null)
     {
         _logger = logger;
         _onVolumeChanged = onVolumeChanged;
         _onDefaultDeviceChanged = onDefaultDeviceChanged;
+        _onAudioDeviceReconnected = onAudioDeviceReconnected;
     }
 
     public EndpointSnapshot? InitializeAndBindDefault()
@@ -53,7 +56,7 @@ internal sealed class WasapiVolumeMonitor : IDisposable
         {
             var type = Type.GetTypeFromCLSID(CoreAudioGuids.MMDeviceEnumeratorClsid, throwOnError: true)!;
             _enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(type)!;
-            _notificationClient = new NotificationClientSink(_onDefaultDeviceChanged);
+            _notificationClient = new NotificationClientSink(_onDefaultDeviceChanged, _onAudioDeviceReconnected);
             var hr = _enumerator.RegisterEndpointNotificationCallback(_notificationClient);
             NotificationCallbackRegistered = hr == 0;
             if (!NotificationCallbackRegistered)
@@ -74,6 +77,37 @@ internal sealed class WasapiVolumeMonitor : IDisposable
             var hr = _enumerator.GetDefaultAudioEndpoint(EDataFlow.ERender, ERole.EConsole, out device);
             if (hr != 0 || device is null) return null;
             return device.GetId(out var id) == 0 ? id : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseCom(device);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a device ID to its friendly name only if it is an audio render (playback) endpoint.
+    /// Returns null for capture devices, unknown IDs, or COM errors. Must be called on the MTA worker thread.
+    /// </summary>
+    public string? TryGetRenderDeviceFriendlyName(string deviceId)
+    {
+        if (_disposed || _enumerator is null || string.IsNullOrWhiteSpace(deviceId)) return null;
+        IMMDevice? device = null;
+        try
+        {
+            var hr = _enumerator.GetDevice(deviceId, out device);
+            if (hr != 0 || device is null) return null;
+
+            if (device is not IMMEndpoint endpoint) return null;
+            hr = endpoint.GetDataFlow(out var flow);
+            if (hr != 0 || flow != EDataFlow.ERender) return null;
+
+            var name = ReadFriendlyName(device);
+            // Return null if friendly name cannot be read so virtual Voicemeeter endpoints can't bypass filtering.
+            return string.IsNullOrWhiteSpace(name) ? null : name;
         }
         catch
         {
@@ -327,10 +361,44 @@ internal sealed class WasapiVolumeMonitor : IDisposable
     }
 
     [ComVisible(true)]
-    private sealed class NotificationClientSink(Action<string?> onDefaultDeviceChanged) : IMMNotificationClient
+    private sealed class NotificationClientSink(
+        Action<string?> onDefaultDeviceChanged,
+        Action<string>? onAudioDeviceReconnected) : IMMNotificationClient
     {
-        public int OnDeviceStateChanged(string? pwstrDeviceId, uint dwNewState) => 0;
-        public int OnDeviceAdded(string? pwstrDeviceId) => 0;
+        private const uint DEVICE_STATE_ACTIVE = 0x00000001;
+
+        public int OnDeviceStateChanged(string? pwstrDeviceId, uint dwNewState)
+        {
+            if (dwNewState == DEVICE_STATE_ACTIVE && !string.IsNullOrWhiteSpace(pwstrDeviceId))
+            {
+                try
+                {
+                    onAudioDeviceReconnected?.Invoke(pwstrDeviceId);
+                }
+                catch
+                {
+                    // Never propagate exceptions across COM callback boundaries.
+                }
+            }
+            return 0;
+        }
+
+        public int OnDeviceAdded(string? pwstrDeviceId)
+        {
+            if (!string.IsNullOrWhiteSpace(pwstrDeviceId))
+            {
+                try
+                {
+                    onAudioDeviceReconnected?.Invoke(pwstrDeviceId);
+                }
+                catch
+                {
+                    // Never propagate exceptions across COM callback boundaries.
+                }
+            }
+            return 0;
+        }
+
         public int OnDeviceRemoved(string? pwstrDeviceId) => 0;
         public int OnPropertyValueChanged(string? pwstrDeviceId, PropertyKey key) => 0;
 

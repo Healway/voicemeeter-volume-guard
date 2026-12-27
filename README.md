@@ -23,7 +23,8 @@ A lightweight, event-driven Windows system tray utility that prevents unexpected
 - **Native bilingual settings UI (English / 简体中文)** — Double-click the tray icon or launch the desktop shortcut while running in the background to open the clean settings window. Automatically follows your Windows display language (`auto`), or switch manually between `English` and `简体中文`.
 - **Guaranteed startup volume restore** — Both `RememberVolume` and `ApplyInitialVolumeOnStartup` are enabled by default, ensuring every launch restores your last saved volume level even if Windows drifted slightly below the step-jump threshold.
 - **Built-in `audiodg.exe` anti-crackle guard** — Enabled by default. When running elevated (e.g., via scheduled logon task), automatically pins `audiodg.exe` to a single non-zero logical CPU core (default Core 2, avoiding physical Core 0 and its hyper-threading sibling) and raises its priority to `High`, eliminating WDM buffer drift/robotic crackling after long uptimes. Automatically re-applies if `audiodg.exe` restarts in the background; degrades gracefully with a single warning when running without admin privileges, and restores defaults if toggled off in the tray menu.
-- **Native power event handling** — Listens to `WM_POWERBROADCAST` directly (locale-independent on non-English Windows) with resume debouncing.
+- **Native power event handling** — Listens to `WM_POWERBROADCAST` directly (locale-independent on non-English Windows) with resume debouncing, plus `GUID_CONSOLE_DISPLAY_STATE` display-wake (`OFF -> ON`) detection.
+- **Display-wake & playback reconnect auto-restart (`v0.2.2`)** — Automatically triggers a debounced (2.5 s debounce / 15 s cooldown) Voicemeeter audio engine restart when your monitor wakes from off or a physical speaker/HDMI playback endpoint reconnects, preventing WDM clock drift crackling even when Windows never enters sleep. Ignores Voicemeeter's own virtual endpoints and blacklisted devices, and aggregates repeated identical spike warnings into 60-second summaries so logs stay clean.
 - **Safe Voicemeeter lifecycle** — Waits asynchronously for Voicemeeter and `VoicemeeterRemote64.dll` to come online without delaying WASAPI protection, runs an optional single engine restart on launch, and monitors health every 8 seconds.
 - **Zero modification to Voicemeeter XML** — Never edits your Voicemeeter configuration files.
 - **Single-instance Mutex, atomic config/state persistence, rotating logs** — Config lives in `%APPDATA%\VoicemeeterVolumeGuard\config.json`, runtime remembered volume in `%APPDATA%\VoicemeeterVolumeGuard\state.json`, and logs in `%LOCALAPPDATA%\VoicemeeterVolumeGuard\logs\guard.log`.
@@ -80,6 +81,8 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 | `ResumeGraceSeconds` | `10` | Grace window after waking from sleep/hibernation |
 | `RestartAudioEngineOnAppLaunch` | `true` | Trigger `Command.Restart` once after Voicemeeter is ready |
 | `RestartAudioEngineOnResume` | `false` | Optionally restart engine after system wake |
+| `RestartAudioEngineOnDisplayWake` | `true` | Auto-restart engine (debounced) when console display transitions `OFF -> ON` |
+| `RestartAudioEngineOnAudioDeviceReconnect` | `true` | Auto-restart engine (debounced) when a physical playback device reconnects |
 | `SyncedStrips` / `SyncedBuses` | `[]` | 0-based indices (`0..7`) to sync; empty = pure spike-guard mode |
 | `SyncMute` | `true` | One-way mute sync from Windows default render device to synced faders |
 | `LimitDbGainTo0` | `false` | Clamp synced Voicemeeter gain ceiling to `0 dB` |

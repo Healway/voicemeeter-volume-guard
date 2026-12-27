@@ -128,6 +128,15 @@ internal interface IMMDevice
 }
 
 [ComImport]
+[Guid("1BE09788-6894-4089-8586-9A2A6C265AC5")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMMEndpoint
+{
+    [PreserveSig]
+    int GetDataFlow(out EDataFlow pDataFlow);
+}
+
+[ComImport]
 [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IPropertyStore
