@@ -34,17 +34,13 @@ internal sealed class GuardEngine : IDisposable
     private Thread? _workerThread;
     private System.Threading.Timer? _healthTimer;
 
-    private const long AutoRestartDebounceMs = 2500;
-    private const long AutoRestartCooldownMs = 15_000;
+    private readonly AutoRestartScheduler _autoRestartScheduler = new();
 
     private bool _vmLaunchHandled;
     private bool _vmProcessSeen;
     private long _vmStartupBufferUntilTickMs;
     private long _vmWaitDeadlineTickMs;
     private long _nextRevertAllowedTickMs;
-    private long _lastEngineRestartTickMs = long.MinValue / 2;
-    private long _pendingAutoRestartAtTickMs;
-    private string? _pendingAutoRestartReason;
     private bool _pendingDeferredRecheck;
     private bool _lastReportedNoDevice;
 
@@ -268,16 +264,13 @@ internal sealed class GuardEngine : IDisposable
             _logger.Warn(spikeSummary);
         }
 
-        if (_pendingAutoRestartAtTickMs > 0 && nowTick >= _pendingAutoRestartAtTickMs)
+        if (!_sm.IsPaused)
         {
-            var reason = _pendingAutoRestartReason ?? "auto";
-            _pendingAutoRestartAtTickMs = 0;
-            _pendingAutoRestartReason = null;
-            if (nowTick - _lastEngineRestartTickMs >= AutoRestartCooldownMs)
+            if (_autoRestartScheduler.TryConsumeDue(nowTick, out var reason, out var deferredByCooldown))
             {
                 try
                 {
-                    PerformEngineRestartWithRecheck(reason);
+                    PerformEngineRestartWithRecheck(reason, allowRetry: true);
                     PublishStatus();
                 }
                 catch (Exception ex)
@@ -285,9 +278,9 @@ internal sealed class GuardEngine : IDisposable
                     _logger.Error($"Deferred auto engine restart ({reason}) failed", ex);
                 }
             }
-            else
+            else if (deferredByCooldown)
             {
-                _logger.Info($"Skipping auto engine restart ({reason}): within {AutoRestartCooldownMs / 1000}s cooldown.");
+                _logger.Info("Deferred pending auto engine restart until active cooldown ends.");
             }
         }
 
@@ -373,6 +366,10 @@ internal sealed class GuardEngine : IDisposable
             case GuardWorkKind.TogglePaused:
                 var nextPaused = !_sm.IsPaused;
                 _sm.SetPaused(nextPaused);
+                if (nextPaused)
+                {
+                    _autoRestartScheduler.ClearPending();
+                }
                 _logger.Info(nextPaused ? "Guard paused by user." : "Guard resumed by user.");
                 if (!nextPaused)
                 {
@@ -563,9 +560,13 @@ internal sealed class GuardEngine : IDisposable
             MarkStateDirty(persist.Value);
         }
         _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
+        if (!HasAnyAutoRestartEnabled(_config))
+        {
+            _autoRestartScheduler.ClearPending();
+        }
         _audiodg.ResetAccessDeniedFlag();
         _audiodgState = _audiodg.EnsureOptimized(_config);
-        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), DisplayWakeRestart={_config.RestartAudioEngineOnDisplayWake}, DeviceReconnectRestart={_config.RestartAudioEngineOnAudioDeviceReconnect}, Lang={_config.Language}");
+        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), ResumeRestart={_config.RestartAudioEngineOnResume}, DisplayWakeRestart={_config.RestartAudioEngineOnDisplayWake}, DeviceReconnectRestart={_config.RestartAudioEngineOnAudioDeviceReconnect}, Lang={_config.Language}");
         ReevaluateCurrentVolume();
         PublishStatus();
     }
@@ -581,6 +582,10 @@ internal sealed class GuardEngine : IDisposable
             MarkStateDirty(persist.Value);
         }
         _deviceGuarded = DeviceFilter.ShouldGuardDevice(_currentDeviceName, _config);
+        if (!HasAnyAutoRestartEnabled(_config))
+        {
+            _autoRestartScheduler.ClearPending();
+        }
         _audiodg.ResetAccessDeniedFlag();
         _audiodgState = _audiodg.EnsureOptimized(_config);
         _logger.Info($"Config reloaded: HardCeiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), SpikeGuard={_config.EnableSpikeGuard}, FaderSync={_config.HasFaderSyncTargets}, AudiodgFix={_config.EnableAudiodgCrackleFix}({_audiodgState})");
@@ -708,35 +713,48 @@ internal sealed class GuardEngine : IDisposable
     private void HandleSystemResume()
     {
         _logger.Info("WM_POWERBROADCAST resume event received.");
-        _audiodgState = _audiodg.EnsureOptimized(_config);
-        var snap = _wasapi!.RebindDefaultEndpoint();
-        if (snap is null)
+        if (_autoRestartScheduler.RecordSystemResume(Environment.TickCount64))
         {
-            ResetDeviceStateUnsafe();
-            if (!_lastReportedNoDevice)
-            {
-                _lastReportedNoDevice = true;
-                _logger.Warn("No default render device available immediately after system resume.");
-            }
-            if (_config.RestartAudioEngineOnResume)
-            {
-                PerformEngineRestartWithRecheck("system-resume");
-            }
-            PublishStatus();
-            return;
+            _logger.Info("Extended pending Voicemeeter audio engine restart for post-resume stabilization window.");
         }
 
-        _lastReportedNoDevice = false;
-        ApplyEndpointSnapshotUnsafe(snap);
+        try
+        {
+            _audiodgState = _audiodg.EnsureOptimized(_config);
+            var snap = _wasapi!.RebindDefaultEndpoint();
+            if (snap is null)
+            {
+                ResetDeviceStateUnsafe();
+                if (!_lastReportedNoDevice)
+                {
+                    _lastReportedNoDevice = true;
+                    _logger.Warn("No default render device available immediately after system resume.");
+                }
+            }
+            else
+            {
+                _lastReportedNoDevice = false;
+                ApplyEndpointSnapshotUnsafe(snap);
 
-        if (_deviceGuarded && snap.VolumeReadSucceeded)
-        {
-            var decision = _sm.OnSystemResume(snap.VolumePercent, snap.IsMuted, MonotonicNow());
-            ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: false);
+                if (_deviceGuarded && snap.VolumeReadSucceeded)
+                {
+                    var decision = _sm.OnSystemResume(snap.VolumePercent, snap.IsMuted, MonotonicNow());
+                    ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: true);
+                }
+            }
         }
-        else if (_config.RestartAudioEngineOnResume)
+        finally
         {
-            PerformEngineRestartWithRecheck("system-resume");
+            if (!_disposed)
+            {
+                // Re-anchor the post-resume stabilization window after RebindDefaultEndpoint finishes,
+                // because S3 wake enumeration can block for several seconds.
+                _ = _autoRestartScheduler.RecordSystemResume(Environment.TickCount64);
+                if (_config.RestartAudioEngineOnResume)
+                {
+                    ScheduleDebouncedAutoRestart("system-resume", isSystemResume: true);
+                }
+            }
         }
 
         PublishStatus();
@@ -867,29 +885,41 @@ internal sealed class GuardEngine : IDisposable
         PublishStatus();
     }
 
-    private void ScheduleDebouncedAutoRestart(string reason)
+    private static bool HasAnyAutoRestartEnabled(GuardConfig config) =>
+        config.RestartAudioEngineOnResume ||
+        config.RestartAudioEngineOnDisplayWake ||
+        config.RestartAudioEngineOnAudioDeviceReconnect;
+
+    private void ScheduleDebouncedAutoRestart(string reason, bool isSystemResume = false)
     {
-        if (!_vmLaunchHandled || _vm is null || !_vm.IsConnected) return;
-        var nowTick = Environment.TickCount64;
-        if (nowTick - _lastEngineRestartTickMs < AutoRestartCooldownMs)
+        if (!_vmLaunchHandled || _vm is null)
         {
-            _logger.Info($"Skipping auto engine restart ({reason}): within {AutoRestartCooldownMs / 1000}s cooldown.");
+            _logger.Info($"Skipping auto engine restart ({reason}): Voicemeeter startup not yet initialized.");
             return;
         }
-
-        _pendingAutoRestartReason = reason;
-        _pendingAutoRestartAtTickMs = nowTick + AutoRestartDebounceMs;
-        _logger.Info($"Queued Voicemeeter audio engine restart ({reason}) in {AutoRestartDebounceMs}ms.");
+        var scheduled = _autoRestartScheduler.Schedule(Environment.TickCount64, reason, isSystemResume);
+        _logger.Info($"Queued Voicemeeter audio engine restart ({reason}) in {scheduled.DelayMs}ms (postResume={scheduled.UsedPostResumeDelay}, cooldownDefer={scheduled.DeferredByCooldown}).");
     }
 
-    private void PerformEngineRestartWithRecheck(string reason)
+    private void PerformEngineRestartWithRecheck(string reason, bool allowRetry = false)
     {
         if (_vm is null) return;
-        _lastEngineRestartTickMs = Environment.TickCount64;
         _logger.Info($"Triggering Voicemeeter audio engine restart ({reason}).");
-        _ = _vm.RestartAudioEngine();
-        ScheduleDelayedRecheck(TimeSpan.FromSeconds(2));
-        ScheduleDelayedRecheck(TimeSpan.FromSeconds(6));
+        var ok = _vm.RestartAudioEngine();
+        if (ok)
+        {
+            _autoRestartScheduler.RecordEngineRestarted(Environment.TickCount64, clearPending: true);
+            ScheduleDelayedRecheck(TimeSpan.FromSeconds(2));
+            ScheduleDelayedRecheck(TimeSpan.FromSeconds(6));
+        }
+        else if (allowRetry && _autoRestartScheduler.TryScheduleRetry(Environment.TickCount64, reason, out var retryDelayMs, out var attempt))
+        {
+            _logger.Warn($"Voicemeeter audio engine restart ({reason}) failed; retrying in {retryDelayMs}ms (attempt {attempt}/{AutoRestartScheduler.DefaultMaxRetryCount}).");
+        }
+        else
+        {
+            _logger.Warn($"Voicemeeter audio engine restart ({reason}) did not succeed; cooldown not consumed.");
+        }
     }
 
     private void ScheduleDelayedRecheck(TimeSpan delay)

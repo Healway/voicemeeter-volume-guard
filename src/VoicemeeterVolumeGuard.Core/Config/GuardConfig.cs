@@ -30,7 +30,7 @@ public sealed class GuardConfig
     public int BackoffThrottleMs { get; set; } = 80;
 
     public bool RestartAudioEngineOnAppLaunch { get; set; } = true;
-    public bool RestartAudioEngineOnResume { get; set; } = false;
+    public bool RestartAudioEngineOnResume { get; set; } = true;
     public bool RestartAudioEngineOnDeviceChange { get; set; } = false;
     public bool RestartAudioEngineOnDisplayWake { get; set; } = true;
     public bool RestartAudioEngineOnAudioDeviceReconnect { get; set; } = true;

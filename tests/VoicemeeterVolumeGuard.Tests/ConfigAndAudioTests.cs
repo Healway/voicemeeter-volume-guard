@@ -205,6 +205,7 @@ public sealed class ConfigAndAudioTests
         var cfg = new GuardConfig();
         Assert.True(cfg.RememberVolume);
         Assert.True(cfg.ApplyInitialVolumeOnStartup);
+        Assert.True(cfg.RestartAudioEngineOnResume);
         Assert.Equal("auto", cfg.Language);
 
         cfg.Language = "zh";

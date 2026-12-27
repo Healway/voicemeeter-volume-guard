@@ -24,7 +24,7 @@
 - **每次启动强制恢复记忆音量**：默认同时开启 `RememberVolume` 与 `ApplyInitialVolumeOnStartup`，确保开机或重启工具后音量严格恢复为上次调好的数值（即使系统开机音量仅轻微偏移、未达到 20% 飙升阈值也会精准拉回）。
 - **内置 `audiodg.exe` 防震颤/爆音守护**：默认开启。以管理员权限运行（例如高权限登录自启任务）时，自动将 Windows 音频引擎 `audiodg.exe` 锁定到单颗非 0 号逻辑核心（默认 Core 2，避开承担系统中断的物理 Core 0 及其超线程兄弟）并设为 `High` 高优先级，有效防止长跑后 WDM 缓冲失步导致的震颤与爆音；即使 `audiodg.exe` 后台重启换了 PID 也会自动重锁；非管理员权限下优雅降级（仅告警一次，不影响防 100% 守护），托盘取消勾选后自动恢复系统默认。
 - **原生电源与开屏事件监听**：直接监听 Win32 `WM_POWERBROADCAST`（带唤醒消息去重防抖）及 `GUID_CONSOLE_DISPLAY_STATE` 屏幕熄灭→点亮事件，与系统语言完全无关。
-- **开屏与音响/HDMI 重连自动重启引擎 + 日志降噪（`v0.2.2`）**：检测到屏幕重新点亮或物理播放设备（排除 Voicemeeter 自身虚拟端点及黑名单）重新上线后，自动经 2.5 秒防抖与 15 秒冷却重启一次 Voicemeeter 音频引擎，解决电脑不睡眠仅关开屏/重连音响导致的 WDM 时钟失步震颤；同时对持续重复的飙升拦截日志按 60 秒窗口聚合汇总，避免刷屏。
+- **开屏、音响/HDMI 重连与睡眠唤醒稳态防抖自动重启引擎 + 日志降噪（`v0.2.3`）**：检测到屏幕重新点亮、物理播放设备（排除 Voicemeeter 自身虚拟端点及黑名单）重新上线或系统从睡眠唤醒后，自动防抖重启一次 Voicemeeter 音频引擎：常规开屏/重连使用 2.5 秒防抖；睡眠唤醒音频重绑完成后的 30 秒窗口内自动切至 **12 秒稳态防抖**（单轮连续抖动从首次排队起最多顺延 25 秒封顶，避免饿死），15 秒冷却期内的晚到重连改为**合并排队补发**而非直接丢弃，且自动重启失败时最多自动重试 3 次（间隔 3 秒），彻底解决 USB/HDMI 设备未就绪时抢跑重启导致的震颤；同时对持续重复的飙升拦截日志按 60 秒窗口聚合汇总，避免刷屏。
 - **稳态启动与健康检查**：异步等待 Voicemeeter 及 `VoicemeeterRemote64.dll` 就绪（不阻塞 WASAPI 防护立即生效），可选启动时重启一次引擎并做二次音量复核，每 8 秒轻量检查连接存活。
 - **零侵入 Voicemeeter 配置**：绝不读写或修改 Voicemeeter 的 XML 配置文件。
 - **单实例互斥锁、原子落盘与滚动日志**：配置位于 `%APPDATA%\VoicemeeterVolumeGuard\config.json`，运行记忆音量位于 `%APPDATA%\VoicemeeterVolumeGuard\state.json`，日志位于 `%LOCALAPPDATA%\VoicemeeterVolumeGuard\logs\guard.log`（2 MB 自动轮转）。
@@ -80,7 +80,7 @@ dotnet publish src/VoicemeeterVolumeGuard/VoicemeeterVolumeGuard.csproj `
 | `DeviceChangeGraceSeconds` | `8` | 默认播放设备切换后的保护宽限期（秒） |
 | `ResumeGraceSeconds` | `10` | 睡眠/休眠唤醒后的保护宽限期（秒） |
 | `RestartAudioEngineOnAppLaunch` | `true` | Voicemeeter 就绪后自动重启一次音频引擎 |
-| `RestartAudioEngineOnResume` | `false` | 系统唤醒后是否自动重启音频引擎 |
+| `RestartAudioEngineOnResume` | `true` | 系统唤醒后经 12 秒稳态防抖自动重启音频引擎（新安装默认开启；从旧版升级的用户请在设置面板手动勾选） |
 | `RestartAudioEngineOnDisplayWake` | `true` | 屏幕从熄灭重新点亮时自动防抖重启引擎（防震颤） |
 | `RestartAudioEngineOnAudioDeviceReconnect` | `true` | 物理音响/HDMI 播放设备重新上线时自动防抖重启引擎 |
 | `SyncedStrips` / `SyncedBuses` | `[]` | 需同步的 0 起始编号（`0..7`）；留空为纯防飙升模式 |
