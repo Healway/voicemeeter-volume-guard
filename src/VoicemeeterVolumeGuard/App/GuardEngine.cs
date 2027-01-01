@@ -35,6 +35,13 @@ internal sealed class GuardEngine : IDisposable
     private System.Threading.Timer? _healthTimer;
 
     private readonly AutoRestartScheduler _autoRestartScheduler = new();
+    private readonly OutputMuteGuardPolicy _outputMutePolicy = new();
+    private long _unmutedOutputCount;
+    private IReadOnlyList<string> _cachedVmHardwareOutputs = [];
+    private long _pendingDelayedOutputMuteRecheckTickMs = long.MaxValue;
+    private string _pendingDelayedOutputMuteRecheckReason = string.Empty;
+    private long _pendingRetryOutputMuteRecheckTickMs = long.MaxValue;
+    private string _pendingRetryOutputMuteRecheckReason = string.Empty;
 
     private bool _vmLaunchHandled;
     private bool _vmProcessSeen;
@@ -111,6 +118,7 @@ internal sealed class GuardEngine : IDisposable
     public void RequestSetHardCeilingPreset(int percent) => Enqueue(new GuardWorkItem(GuardWorkKind.SetHardCeilingPreset, IntValue: percent));
     public void RequestToggleCeilingUnlocked() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleCeilingUnlocked));
     public void RequestToggleAudiodgCrackleFix() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleAudiodgCrackleFix));
+    public void RequestToggleGuardOutputEndpointsAgainstMute() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleGuardOutputEndpointsAgainstMute));
     public void RequestToggleRememberAndRestoreVolume() => Enqueue(new GuardWorkItem(GuardWorkKind.ToggleRememberAndRestoreVolume));
     public void RequestSetLanguage(string language) => Enqueue(new GuardWorkItem(GuardWorkKind.SetLanguage, StringValue: language));
     public void RequestSaveFullConfig(GuardConfig updatedConfig) => Enqueue(new GuardWorkItem(GuardWorkKind.SaveFullConfig, ConfigPayload: updatedConfig.Clone()));
@@ -148,6 +156,8 @@ internal sealed class GuardEngine : IDisposable
             EnableAudiodgCrackleFix: _config.EnableAudiodgCrackleFix,
             AudiodgCpuCoreIndex: _config.AudiodgCpuCoreIndex,
             AudiodgState: _audiodgState,
+            GuardOutputEndpointsAgainstMute: _config.GuardOutputEndpointsAgainstMute,
+            UnmutedOutputCount: _unmutedOutputCount,
             RememberVolume: _config.RememberVolume,
             ApplyInitialVolumeOnStartup: _config.ApplyInitialVolumeOnStartup,
             Language: _config.Language);
@@ -290,6 +300,41 @@ internal sealed class GuardEngine : IDisposable
             try { ReevaluateCurrentVolume(); } catch (Exception ex) { _logger.Error("Deferred recheck failed", ex); }
         }
 
+        if (!_sm.IsPaused)
+        {
+            var delayedDue = _pendingDelayedOutputMuteRecheckTickMs != long.MaxValue && nowTick >= _pendingDelayedOutputMuteRecheckTickMs;
+            var retryDue = _pendingRetryOutputMuteRecheckTickMs != long.MaxValue && nowTick >= _pendingRetryOutputMuteRecheckTickMs;
+            if (delayedDue || retryDue)
+            {
+                var recheckReason = delayedDue && retryDue
+                    ? $"{_pendingDelayedOutputMuteRecheckReason}+{_pendingRetryOutputMuteRecheckReason}"
+                    : delayedDue
+                        ? _pendingDelayedOutputMuteRecheckReason
+                        : _pendingRetryOutputMuteRecheckReason;
+                if (delayedDue)
+                {
+                    _pendingDelayedOutputMuteRecheckTickMs = long.MaxValue;
+                    _pendingDelayedOutputMuteRecheckReason = string.Empty;
+                }
+                if (retryDue)
+                {
+                    _pendingRetryOutputMuteRecheckTickMs = long.MaxValue;
+                    _pendingRetryOutputMuteRecheckReason = string.Empty;
+                }
+                try
+                {
+                    if (CheckOutputEndpointsUnmute(recheckReason))
+                    {
+                        PublishStatus();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Delayed output mute recheck ({recheckReason}) failed", ex);
+                }
+            }
+        }
+
         if (!_vmLaunchHandled && _vmProcessSeen && _vmStartupBufferUntilTickMs > 0 && nowTick >= _vmStartupBufferUntilTickMs)
         {
             _vmStartupBufferUntilTickMs = 0;
@@ -325,6 +370,8 @@ internal sealed class GuardEngine : IDisposable
             var decision = _sm.OnStartupReady(snap.VolumePercent, snap.IsMuted, MonotonicNow());
             ApplyDecision(decision, snap.VolumePercent, snap.IsMuted, skipEngineRestart: true);
         }
+
+        CheckOutputEndpointsUnmute("startup");
     }
 
     private void HandleWorkItem(GuardWorkItem item)
@@ -363,17 +410,24 @@ internal sealed class GuardEngine : IDisposable
                 HandlePostRestartRecheck();
                 break;
 
+            case GuardWorkKind.OutputMuteRecheck:
+                CheckOutputEndpointsUnmute(item.StringValue ?? "recheck");
+                PublishStatus();
+                break;
+
             case GuardWorkKind.TogglePaused:
                 var nextPaused = !_sm.IsPaused;
                 _sm.SetPaused(nextPaused);
                 if (nextPaused)
                 {
                     _autoRestartScheduler.ClearPending();
+                    ClearPendingOutputMuteRecheck();
                 }
                 _logger.Info(nextPaused ? "Guard paused by user." : "Guard resumed by user.");
                 if (!nextPaused)
                 {
                     ReevaluateCurrentVolume();
+                    CheckOutputEndpointsUnmute("guard-resumed");
                 }
                 PublishStatus();
                 break;
@@ -403,6 +457,10 @@ internal sealed class GuardEngine : IDisposable
 
             case GuardWorkKind.ToggleAudiodgCrackleFix:
                 ApplyAudiodgCrackleFixUpdate(!_config.EnableAudiodgCrackleFix);
+                break;
+
+            case GuardWorkKind.ToggleGuardOutputEndpointsAgainstMute:
+                ApplyGuardOutputMuteUpdate(!_config.GuardOutputEndpointsAgainstMute);
                 break;
 
             case GuardWorkKind.ToggleRememberAndRestoreVolume:
@@ -490,6 +548,36 @@ internal sealed class GuardEngine : IDisposable
         PublishStatus();
     }
 
+    private void ApplyGuardOutputMuteUpdate(bool enabled)
+    {
+        var updated = _config.Clone();
+        updated.GuardOutputEndpointsAgainstMute = enabled;
+        updated.Normalize();
+
+        try
+        {
+            _configStore.SaveConfig(updated);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to save config.json for output mute guard change", ex);
+        }
+
+        _config = updated;
+        _configSnapshot = updated.Clone();
+        _outputMutePolicy.Reset();
+        _logger.Info($"Output endpoint mute guard toggled: enabled={enabled}");
+        if (enabled)
+        {
+            CheckOutputEndpointsUnmute("toggled-on");
+        }
+        else
+        {
+            ClearPendingOutputMuteRecheck();
+        }
+        PublishStatus();
+    }
+
     private void ApplyRememberAndRestoreUpdate(bool enabled)
     {
         var updated = _config.Clone();
@@ -566,8 +654,14 @@ internal sealed class GuardEngine : IDisposable
         }
         _audiodg.ResetAccessDeniedFlag();
         _audiodgState = _audiodg.EnsureOptimized(_config);
-        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), ResumeRestart={_config.RestartAudioEngineOnResume}, DisplayWakeRestart={_config.RestartAudioEngineOnDisplayWake}, DeviceReconnectRestart={_config.RestartAudioEngineOnAudioDeviceReconnect}, Lang={_config.Language}");
+        _outputMutePolicy.Reset();
+        if (!_config.GuardOutputEndpointsAgainstMute)
+        {
+            ClearPendingOutputMuteRecheck();
+        }
+        _logger.Info($"Config saved via settings UI: Spike={_config.EnableSpikeGuard}, Remember={_config.RememberVolume}, ApplyOnStart={_config.ApplyInitialVolumeOnStartup}, Ceiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), Audiodg={_config.EnableAudiodgCrackleFix}(C{_config.AudiodgCpuCoreIndex},{_audiodgState}), ResumeRestart={_config.RestartAudioEngineOnResume}, DisplayWakeRestart={_config.RestartAudioEngineOnDisplayWake}, DeviceReconnectRestart={_config.RestartAudioEngineOnAudioDeviceReconnect}, OutputMuteGuard={_config.GuardOutputEndpointsAgainstMute}, Lang={_config.Language}");
         ReevaluateCurrentVolume();
+        CheckOutputEndpointsUnmute("config-updated");
         PublishStatus();
     }
 
@@ -588,8 +682,14 @@ internal sealed class GuardEngine : IDisposable
         }
         _audiodg.ResetAccessDeniedFlag();
         _audiodgState = _audiodg.EnsureOptimized(_config);
-        _logger.Info($"Config reloaded: HardCeiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), SpikeGuard={_config.EnableSpikeGuard}, FaderSync={_config.HasFaderSyncTargets}, AudiodgFix={_config.EnableAudiodgCrackleFix}({_audiodgState})");
+        _outputMutePolicy.Reset();
+        if (!_config.GuardOutputEndpointsAgainstMute)
+        {
+            ClearPendingOutputMuteRecheck();
+        }
+        _logger.Info($"Config reloaded: HardCeiling={_config.EnableHardCeiling}({_config.HardCeilingPercent}%), SpikeGuard={_config.EnableSpikeGuard}, FaderSync={_config.HasFaderSyncTargets}, AudiodgFix={_config.EnableAudiodgCrackleFix}({_audiodgState}), OutputMuteGuard={_config.GuardOutputEndpointsAgainstMute}");
         ReevaluateCurrentVolume();
+        CheckOutputEndpointsUnmute("config-updated");
         PublishStatus();
     }
 
@@ -644,6 +744,7 @@ internal sealed class GuardEngine : IDisposable
         }
 
         TryHandleVoicemeeterStartupAndHealth(isStartupAttempt: false);
+        CheckOutputEndpointsUnmute("health-tick");
         PublishStatus();
     }
 
@@ -754,6 +855,8 @@ internal sealed class GuardEngine : IDisposable
                 {
                     ScheduleDebouncedAutoRestart("system-resume", isSystemResume: true);
                 }
+                CheckOutputEndpointsUnmute("system-resume");
+                ScheduleDelayedOutputMuteRecheck(TimeSpan.FromSeconds(4), "system-resume-delayed");
             }
         }
 
@@ -764,15 +867,18 @@ internal sealed class GuardEngine : IDisposable
     {
         _audiodgState = _audiodg.EnsureOptimized(_config);
         var read = _wasapi?.TryReadVolume();
-        if (read is null) return;
-        _currentVolumePercent = read.Value.percent;
-        _currentMuted = read.Value.muted;
-
-        if (_deviceGuarded)
+        if (read is not null)
         {
-            var decision = _sm.OnEngineRestarted(read.Value.percent, read.Value.muted, MonotonicNow());
-            ApplyDecision(decision, read.Value.percent, read.Value.muted, skipEngineRestart: true);
+            _currentVolumePercent = read.Value.percent;
+            _currentMuted = read.Value.muted;
+
+            if (_deviceGuarded)
+            {
+                var decision = _sm.OnEngineRestarted(read.Value.percent, read.Value.muted, MonotonicNow());
+                ApplyDecision(decision, read.Value.percent, read.Value.muted, skipEngineRestart: true);
+            }
         }
+        CheckOutputEndpointsUnmute("post-restart");
         PublishStatus();
     }
 
@@ -825,6 +931,7 @@ internal sealed class GuardEngine : IDisposable
             if (_vm.EnsureConnected())
             {
                 _vmLaunchHandled = true;
+                CheckOutputEndpointsUnmute("vm-connected");
                 if (_config.RestartAudioEngineOnAppLaunch)
                 {
                     PerformEngineRestartWithRecheck("app-launch");
@@ -856,6 +963,8 @@ internal sealed class GuardEngine : IDisposable
         {
             ScheduleDebouncedAutoRestart("display-wake");
         }
+        CheckOutputEndpointsUnmute("display-wake");
+        ScheduleDelayedOutputMuteRecheck(TimeSpan.FromSeconds(4), "display-wake-delayed");
         PublishStatus();
     }
 
@@ -882,7 +991,118 @@ internal sealed class GuardEngine : IDisposable
         {
             ScheduleDebouncedAutoRestart($"device-reconnect({name})");
         }
+        CheckOutputEndpointsUnmute($"device-reconnect({name})");
+        ScheduleDelayedOutputMuteRecheck(TimeSpan.FromSeconds(4), $"device-reconnect-delayed({name})");
         PublishStatus();
+    }
+
+    private bool CheckOutputEndpointsUnmute(string trigger)
+    {
+        if (_disposed || _sm.IsPaused || !_config.GuardOutputEndpointsAgainstMute || _wasapi is null)
+        {
+            return false;
+        }
+
+        // Read live default endpoint mute state so we never fight an intentional mute key press.
+        // Fail safe if default endpoint state cannot be read.
+        var defaultRead = _wasapi.TryReadVolume();
+        if (defaultRead is null)
+        {
+            return false;
+        }
+
+        _currentVolumePercent = defaultRead.Value.percent;
+        _currentMuted = defaultRead.Value.muted;
+
+        if (_currentMuted)
+        {
+            return false;
+        }
+
+        if (_vm is { IsConnected: true } && _vm.TryGetHardwareOutputDeviceNames(out var liveOutputs))
+        {
+            _cachedVmHardwareOutputs = liveOutputs;
+        }
+
+        var anyUnmuted = false;
+        var endpoints = _wasapi.EnumerateMutedRenderEndpoints(_currentDeviceId);
+        foreach (var ep in endpoints)
+        {
+            if (!OutputMuteGuardPolicy.ShouldGuardOutputEndpoint(
+                    ep.DeviceName,
+                    ep.DeviceId,
+                    _currentDeviceId,
+                    _cachedVmHardwareOutputs,
+                    _config))
+            {
+                continue;
+            }
+
+            var nowTick = Environment.TickCount64;
+            var attempt = _outputMutePolicy.EvaluateAttempt(ep.DeviceId, nowTick);
+            if (!attempt.ShouldUnmute)
+            {
+                if (attempt.ShouldLogBackoffWarning)
+                {
+                    _logger.Warn($"Output mute guard entering backoff for '{ep.DeviceName}' after repeated unexpected mutes (trigger={trigger}).");
+                }
+                continue;
+            }
+
+            if (_wasapi.TryUnmuteRenderEndpoint(ep.DeviceId, out var hr))
+            {
+                _outputMutePolicy.RecordUnmuteAttempt(ep.DeviceId, nowTick);
+                _unmutedOutputCount++;
+                anyUnmuted = true;
+                var volLabel = ep.VolumePercent >= 0 ? $"{ep.VolumePercent}%" : "N/A";
+                _logger.Warn($"Auto-unmuted Voicemeeter output endpoint '{ep.DeviceName}' (trigger={trigger}, vol={volLabel}, total={_unmutedOutputCount}).");
+            }
+            else
+            {
+                _outputMutePolicy.RecordFailedAttempt(ep.DeviceId, nowTick);
+                _logger.Warn($"Failed to auto-unmute output endpoint '{ep.DeviceName}' (trigger={trigger}, hr=0x{hr:X8}).");
+                ScheduleRetryOutputMuteRecheck(
+                    TimeSpan.FromMilliseconds(OutputMuteGuardPolicy.DefaultFailedRetryIntervalMs),
+                    $"retry-failed({ep.DeviceName})");
+            }
+        }
+
+        return anyUnmuted;
+    }
+
+    private void ScheduleDelayedOutputMuteRecheck(TimeSpan delay, string reason)
+    {
+        if (_disposed || _sm.IsPaused || !_config.GuardOutputEndpointsAgainstMute)
+        {
+            return;
+        }
+
+        // Dedicated slot for wake/reconnect/resume fallback rechecks; independent from failed-attempt retries.
+        _pendingDelayedOutputMuteRecheckTickMs = Environment.TickCount64 + (long)delay.TotalMilliseconds;
+        _pendingDelayedOutputMuteRecheckReason = reason;
+    }
+
+    private void ScheduleRetryOutputMuteRecheck(TimeSpan delay, string reason)
+    {
+        if (_disposed || _sm.IsPaused || !_config.GuardOutputEndpointsAgainstMute)
+        {
+            return;
+        }
+
+        var targetTick = Environment.TickCount64 + (long)delay.TotalMilliseconds;
+        if (targetTick < _pendingRetryOutputMuteRecheckTickMs)
+        {
+            _pendingRetryOutputMuteRecheckTickMs = targetTick;
+            _pendingRetryOutputMuteRecheckReason = reason;
+        }
+    }
+
+    private void ClearPendingOutputMuteRecheck()
+    {
+        _pendingDelayedOutputMuteRecheckTickMs = long.MaxValue;
+        _pendingDelayedOutputMuteRecheckReason = string.Empty;
+        _pendingRetryOutputMuteRecheckTickMs = long.MaxValue;
+        _pendingRetryOutputMuteRecheckReason = string.Empty;
     }
 
     private static bool HasAnyAutoRestartEnabled(GuardConfig config) =>

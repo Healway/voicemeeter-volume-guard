@@ -12,12 +12,20 @@ internal sealed record EndpointSnapshot(
     bool IsMuted,
     bool VolumeReadSucceeded);
 
+internal sealed record RenderEndpointState(
+    string DeviceId,
+    string DeviceName,
+    int VolumePercent,
+    bool IsMuted);
+
 /// <summary>
 /// Owns all WASAPI COM objects. Must be accessed exclusively from a single MTA worker thread.
 /// Callbacks only emit lightweight events without touching COM setters or Voicemeeter DLL.
 /// </summary>
 internal sealed class WasapiVolumeMonitor : IDisposable
 {
+    private const uint DEVICE_STATE_ACTIVE = 0x00000001;
+
     private readonly RotatingFileLogger _logger;
     private readonly Action<long, int, bool, Guid> _onVolumeChanged;
     private readonly Action<string?> _onDefaultDeviceChanged;
@@ -84,7 +92,7 @@ internal sealed class WasapiVolumeMonitor : IDisposable
         }
         finally
         {
-            ReleaseCom(device);
+            ReleaseComRef(device);
         }
     }
 
@@ -115,7 +123,7 @@ internal sealed class WasapiVolumeMonitor : IDisposable
         }
         finally
         {
-            ReleaseCom(device);
+            ReleaseComRef(device);
         }
     }
 
@@ -234,6 +242,162 @@ internal sealed class WasapiVolumeMonitor : IDisposable
         }
     }
 
+    /// <summary>
+    /// Enumerates active non-default, non-Voicemeeter audio render endpoints that are currently muted.
+    /// Uses single-ref Marshal.ReleaseComObject so shared RCWs held by the default-device listener are never severed.
+    /// Must be called exclusively on the MTA worker thread.
+    /// </summary>
+    public IReadOnlyList<RenderEndpointState> EnumerateMutedRenderEndpoints(string? excludeDeviceId = null)
+    {
+        var results = new List<RenderEndpointState>();
+        if (_disposed || _enumerator is null) return results;
+
+        IMMDeviceCollection? collection = null;
+        try
+        {
+            var hr = _enumerator.EnumAudioEndpoints(EDataFlow.ERender, DEVICE_STATE_ACTIVE, out collection);
+            if (hr != 0 || collection is null)
+            {
+                _logger.Warn($"EnumAudioEndpoints failed: 0x{hr:X8}");
+                return results;
+            }
+
+            hr = collection.GetCount(out var count);
+            if (hr != 0)
+            {
+                _logger.Warn($"IMMDeviceCollection.GetCount failed: 0x{hr:X8}");
+                return results;
+            }
+
+            var iidVol = CoreAudioGuids.IAudioEndpointVolumeIid;
+            for (uint i = 0; i < count; i++)
+            {
+                IMMDevice? device = null;
+                object? rawVolObj = null;
+                IAudioEndpointVolume? endpointVolume = null;
+                try
+                {
+                    hr = collection.Item(i, out device);
+                    if (hr != 0 || device is null) continue;
+
+                    if (device.GetId(out var deviceId) != 0 || string.IsNullOrWhiteSpace(deviceId))
+                    {
+                        continue;
+                    }
+
+                    // Never activate IAudioEndpointVolume on the active default endpoint during sweep.
+                    if ((!string.IsNullOrWhiteSpace(excludeDeviceId) &&
+                         string.Equals(deviceId.Trim(), excludeDeviceId.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrWhiteSpace(CurrentDeviceId) &&
+                         string.Equals(deviceId.Trim(), CurrentDeviceId.Trim(), StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    var friendlyName = ReadFriendlyName(device);
+                    if (friendlyName.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase) ||
+                        friendlyName.Contains("Voicemeeter", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    hr = device.Activate(ref iidVol, ClsCtx.All, IntPtr.Zero, out rawVolObj);
+                    if (hr != 0 || rawVolObj is not IAudioEndpointVolume vol) continue;
+
+                    endpointVolume = vol;
+                    rawVolObj = null;
+
+                    var hrMute = endpointVolume.GetMute(out var muted);
+                    if (hrMute != 0 || !muted)
+                    {
+                        continue;
+                    }
+
+                    var pct = -1;
+                    if (endpointVolume.GetMasterVolumeLevelScalar(out var scalar) == 0)
+                    {
+                        pct = (int)Math.Round(Math.Clamp(scalar, 0f, 1f) * 100.0, MidpointRounding.AwayFromZero);
+                    }
+
+                    results.Add(new RenderEndpointState(
+                        deviceId,
+                        string.IsNullOrWhiteSpace(friendlyName) ? deviceId : friendlyName,
+                        pct,
+                        IsMuted: true));
+                }
+                catch
+                {
+                    // Skip transiently invalidated endpoints during enumeration.
+                }
+                finally
+                {
+                    ReleaseComRef(endpointVolume ?? rawVolObj);
+                    ReleaseComRef(device);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"EnumerateMutedRenderEndpoints failed: {ex.Message}");
+        }
+        finally
+        {
+            ReleaseComRef(collection);
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Clears only the mute flag on the specified non-default render endpoint without touching its volume scalar.
+    /// Must be called exclusively on the MTA worker thread.
+    /// </summary>
+    public bool TryUnmuteRenderEndpoint(string deviceId, out int hresult)
+    {
+        hresult = -1;
+        if (_disposed || _enumerator is null || string.IsNullOrWhiteSpace(deviceId)) return false;
+
+        if (!string.IsNullOrWhiteSpace(CurrentDeviceId) &&
+            string.Equals(deviceId.Trim(), CurrentDeviceId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        IMMDevice? device = null;
+        object? rawVolObj = null;
+        IAudioEndpointVolume? endpointVolume = null;
+        try
+        {
+            hresult = _enumerator.GetDevice(deviceId, out device);
+            if (hresult != 0 || device is null) return false;
+
+            var iidVol = CoreAudioGuids.IAudioEndpointVolumeIid;
+            hresult = device.Activate(ref iidVol, ClsCtx.All, IntPtr.Zero, out rawVolObj);
+            if (hresult != 0 || rawVolObj is not IAudioEndpointVolume vol) return false;
+
+            endpointVolume = vol;
+            rawVolObj = null;
+
+            var ctx = VolumeGuardStateMachine.SelfEventContext;
+            hresult = endpointVolume.SetMute(false, ref ctx);
+            return hresult == 0;
+        }
+        catch (COMException ex)
+        {
+            hresult = ex.ErrorCode;
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ReleaseComRef(endpointVolume ?? rawVolObj);
+            ReleaseComRef(device);
+        }
+    }
+
     private (int percent, bool muted)? ReadCurrentVolumeInternal()
     {
         if (_endpointVolume is null) return null;
@@ -322,6 +486,22 @@ internal sealed class WasapiVolumeMonitor : IDisposable
     private void ThrowIfDisposed()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(WasapiVolumeMonitor));
+    }
+
+    private static void ReleaseComRef(object? obj)
+    {
+        if (obj is null) return;
+        try
+        {
+            if (Marshal.IsComObject(obj))
+            {
+                _ = Marshal.ReleaseComObject(obj);
+            }
+        }
+        catch
+        {
+            // Best-effort single-reference COM release.
+        }
     }
 
     private static void ReleaseCom(object? obj)

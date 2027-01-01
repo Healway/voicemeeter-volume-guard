@@ -34,6 +34,8 @@ public sealed class GuardConfig
     public bool RestartAudioEngineOnDeviceChange { get; set; } = false;
     public bool RestartAudioEngineOnDisplayWake { get; set; } = true;
     public bool RestartAudioEngineOnAudioDeviceReconnect { get; set; } = true;
+    public bool GuardOutputEndpointsAgainstMute { get; set; } = true;
+    public List<string> OutputEndpointMuteGuardKeywords { get; set; } = [];
 
     public int VoicemeeterWaitTimeoutSeconds { get; set; } = 60;
     public int StartupBufferSeconds { get; set; } = 3;
@@ -95,6 +97,7 @@ public sealed class GuardConfig
         SyncedBuses = SanitizeIndices(SyncedBuses);
         DeviceBlacklist = SanitizeStrings(DeviceBlacklist);
         DeviceWhitelistKeywords = SanitizeStrings(DeviceWhitelistKeywords);
+        OutputEndpointMuteGuardKeywords = SanitizeStrings(OutputEndpointMuteGuardKeywords);
         GitHubRepo = (GitHubRepo ?? string.Empty).Trim();
     }
 
@@ -127,6 +130,8 @@ public sealed class GuardConfig
             RestartAudioEngineOnDeviceChange = RestartAudioEngineOnDeviceChange,
             RestartAudioEngineOnDisplayWake = RestartAudioEngineOnDisplayWake,
             RestartAudioEngineOnAudioDeviceReconnect = RestartAudioEngineOnAudioDeviceReconnect,
+            GuardOutputEndpointsAgainstMute = GuardOutputEndpointsAgainstMute,
+            OutputEndpointMuteGuardKeywords = [.. OutputEndpointMuteGuardKeywords],
             VoicemeeterWaitTimeoutSeconds = VoicemeeterWaitTimeoutSeconds,
             StartupBufferSeconds = StartupBufferSeconds,
             HealthCheckIntervalSeconds = HealthCheckIntervalSeconds,

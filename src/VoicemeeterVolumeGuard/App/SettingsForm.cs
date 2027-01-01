@@ -32,6 +32,7 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _chkRestartLaunch;
     private readonly CheckBox _chkRestartResume;
     private readonly CheckBox _chkRestartDisplayOrDevice;
+    private readonly CheckBox _chkGuardOutputMute;
     private readonly Label _lblFaderHint;
     private readonly CheckBox[] _chkStrips = new CheckBox[8];
     private readonly CheckBox[] _chkBuses = new CheckBox[8];
@@ -46,7 +47,7 @@ internal sealed class SettingsForm : Form
     private readonly Button _btnClose;
     private readonly Label _lblSavedFeedback;
 
-    private static readonly Size BaseClientSize = new(770, 595);
+    private static readonly Size BaseClientSize = new(770, 622);
 
     private bool _suppressLanguageEvent;
     private bool _initialDisplayOrDeviceChecked;
@@ -185,7 +186,8 @@ internal sealed class SettingsForm : Form
 
         _chkRestartLaunch = new CheckBox { AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
         _chkRestartResume = new CheckBox { AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
-        _chkRestartDisplayOrDevice = new CheckBox { AutoSize = true, Margin = new Padding(0, 2, 0, 5) };
+        _chkRestartDisplayOrDevice = new CheckBox { AutoSize = true, Margin = new Padding(0, 2, 0, 3) };
+        _chkGuardOutputMute = new CheckBox { AutoSize = true, Margin = new Padding(0, 2, 0, 5) };
         _lblFaderHint = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(0, 2, 0, 5) };
 
         var stripsRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2) };
@@ -211,6 +213,7 @@ internal sealed class SettingsForm : Form
         engLayout.Controls.Add(_chkRestartLaunch);
         engLayout.Controls.Add(_chkRestartResume);
         engLayout.Controls.Add(_chkRestartDisplayOrDevice);
+        engLayout.Controls.Add(_chkGuardOutputMute);
         engLayout.Controls.Add(_lblFaderHint);
         engLayout.Controls.Add(stripsRow);
         engLayout.Controls.Add(busesRow);
@@ -391,6 +394,7 @@ internal sealed class SettingsForm : Form
         _chkRestartResume.Checked = cfg.RestartAudioEngineOnResume;
         _initialDisplayOrDeviceChecked = cfg.RestartAudioEngineOnDisplayWake || cfg.RestartAudioEngineOnAudioDeviceReconnect;
         _chkRestartDisplayOrDevice.Checked = _initialDisplayOrDeviceChecked;
+        _chkGuardOutputMute.Checked = cfg.GuardOutputEndpointsAgainstMute;
 
         for (var i = 0; i < 8; i++)
         {
@@ -426,6 +430,7 @@ internal sealed class SettingsForm : Form
         _chkRestartLaunch.Text = ui.RestartOnLaunchCheck;
         _chkRestartResume.Text = ui.RestartOnResumeCheck;
         _chkRestartDisplayOrDevice.Text = ui.RestartOnDisplayOrDeviceCheck;
+        _chkGuardOutputMute.Text = ui.GuardOutputMuteCheck;
         _lblFaderHint.Text = ui.FaderSyncHint;
         _chkSyncMute.Text = ui.SyncMuteCheck;
         _chkLimit0Db.Text = ui.Limit0DbCheck;
@@ -488,6 +493,7 @@ internal sealed class SettingsForm : Form
             updated.RestartAudioEngineOnAudioDeviceReconnect = _chkRestartDisplayOrDevice.Checked;
             _initialDisplayOrDeviceChecked = _chkRestartDisplayOrDevice.Checked;
         }
+        updated.GuardOutputEndpointsAgainstMute = _chkGuardOutputMute.Checked;
         updated.SyncedStrips = Enumerable.Range(0, 8).Where(i => _chkStrips[i].Checked).ToList();
         updated.SyncedBuses = Enumerable.Range(0, 8).Where(i => _chkBuses[i].Checked).ToList();
         updated.SyncMute = _chkSyncMute.Checked;

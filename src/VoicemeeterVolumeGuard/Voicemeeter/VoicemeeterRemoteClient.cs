@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 using VoicemeeterVolumeGuard.Core.Audio;
 using VoicemeeterVolumeGuard.Core.Config;
@@ -28,6 +29,11 @@ internal sealed class VoicemeeterRemoteClient : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate int VbvmrSetParameterFloatDelegate([MarshalAs(UnmanagedType.LPStr)] string szParamName, float value);
 
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int VbvmrGetParameterStringWDelegate(
+        [MarshalAs(UnmanagedType.LPStr)] string szParamName,
+        [MarshalAs(UnmanagedType.LPWStr)] StringBuilder szString);
+
     private readonly RotatingFileLogger _logger;
     private IntPtr _dllHandle;
     private VbvmrLoginDelegate? _login;
@@ -35,6 +41,7 @@ internal sealed class VoicemeeterRemoteClient : IDisposable
     private VbvmrGetTypeDelegate? _getType;
     private VbvmrIsDirtyDelegate? _isDirty;
     private VbvmrSetParameterFloatDelegate? _setFloat;
+    private VbvmrGetParameterStringWDelegate? _getStringW;
     private bool _loggedIn;
     private int _lastLoginCode = int.MinValue;
     private bool _disposed;
@@ -234,6 +241,38 @@ internal sealed class VoicemeeterRemoteClient : IDisposable
         return rc == 0;
     }
 
+    public bool TryGetHardwareOutputDeviceNames(out IReadOnlyList<string> names)
+    {
+        var list = new List<string>();
+        names = list;
+        if (!IsConnected || _getStringW is null) return false;
+
+        // Refresh Voicemeeter shared-memory cache before reading string parameters.
+        var dirty = _isDirty?.Invoke() ?? -1;
+        if (dirty < 0)
+        {
+            IsConnected = false;
+            return false;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var busCount = OutputMuteGuardPolicy.GetHardwareBusCount(VoicemeeterType);
+        for (var i = 0; i < busCount; i++)
+        {
+            var sb = new StringBuilder(512);
+            var rc = _getStringW($"Bus[{i}].device.name", sb);
+            if (rc != 0) continue;
+
+            var name = sb.ToString().Trim();
+            if (string.IsNullOrEmpty(name) || name == "-") continue;
+            if (seen.Add(name))
+            {
+                list.Add(name);
+            }
+        }
+        return true;
+    }
+
     public void SyncFaders(int volumePercent, bool isMuted, GuardConfig config)
     {
         if (!config.HasFaderSyncTargets) return;
@@ -298,11 +337,17 @@ internal sealed class VoicemeeterRemoteClient : IDisposable
             return false;
         }
 
+        if (!TryBindExport(handle, "VBVMR_GetParameterStringW", out VbvmrGetParameterStringWDelegate? getStringW))
+        {
+            _logger.Warn($"Optional export VBVMR_GetParameterStringW not found in {DllPath}; output mute guard will rely on configured keywords only.");
+        }
+
         _login = login;
         _logout = logout;
         _getType = getType;
         _isDirty = isDirty;
         _setFloat = setFloat;
+        _getStringW = getStringW;
         _dllHandle = handle;
         return true;
     }
@@ -352,6 +397,7 @@ internal sealed class VoicemeeterRemoteClient : IDisposable
         _getType = null;
         _isDirty = null;
         _setFloat = null;
+        _getStringW = null;
 
         if (_dllHandle != IntPtr.Zero)
         {

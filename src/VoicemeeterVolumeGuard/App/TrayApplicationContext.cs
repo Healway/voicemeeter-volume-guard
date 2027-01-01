@@ -25,6 +25,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _ceilingUnlockItem;
     private readonly ToolStripMenuItem[] _ceilingPresetItems;
     private readonly ToolStripMenuItem _audiodgFixItem;
+    private readonly ToolStripMenuItem _guardOutputMuteItem;
     private readonly ToolStripMenuItem _restartEngineItem;
     private readonly ToolStripMenuItem _languageMenu;
     private readonly ToolStripMenuItem _langAutoItem;
@@ -93,6 +94,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _audiodgFixItem = new ToolStripMenuItem(string.Empty, null, (_, _) => _engine.RequestToggleAudiodgCrackleFix());
         _menu.Items.Add(_audiodgFixItem);
+
+        _guardOutputMuteItem = new ToolStripMenuItem(string.Empty, null, (_, _) => _engine.RequestToggleGuardOutputEndpointsAgainstMute());
+        _menu.Items.Add(_guardOutputMuteItem);
 
         _restartEngineItem = new ToolStripMenuItem(string.Empty, null, (_, _) => _engine.RequestManualRestartEngine());
         _menu.Items.Add(_restartEngineItem);
@@ -261,6 +265,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _ceilingEnableItem.Text = ui.HardCeilingEnableMenu;
         _ceilingUnlockItem.Text = ui.HardCeilingUnlockMenu;
         _audiodgFixItem.Text = ui.AntiCrackleMenu;
+        _guardOutputMuteItem.Text = ui.GuardOutputMuteMenu;
         _restartEngineItem.Text = ui.RestartEngineMenu;
         _languageMenu.Text = ui.LanguageMenu;
         _langAutoItem.Text = ui.LanguageAuto;
@@ -329,6 +334,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _pauseItem.Checked = s.IsPaused;
         _rememberRestoreItem.Checked = s.RememberVolume && s.ApplyInitialVolumeOnStartup;
         _audiodgFixItem.Checked = s.EnableAudiodgCrackleFix;
+        _guardOutputMuteItem.Checked = s.GuardOutputEndpointsAgainstMute;
         _ceilingEnableItem.Checked = s.EnableHardCeiling;
         _ceilingUnlockItem.Checked = s.CeilingTemporarilyUnlocked;
         _ceilingUnlockItem.Enabled = s.EnableHardCeiling;

@@ -227,6 +227,16 @@ public sealed class ConfigAndAudioTests
         Assert.True(cfg.RestartAudioEngineOnAudioDeviceReconnect);
         Assert.Equal(cfg.RestartAudioEngineOnDisplayWake, cloned.RestartAudioEngineOnDisplayWake);
         Assert.Equal(cfg.RestartAudioEngineOnAudioDeviceReconnect, cloned.RestartAudioEngineOnAudioDeviceReconnect);
+
+        Assert.True(cfg.GuardOutputEndpointsAgainstMute);
+        Assert.Empty(cfg.OutputEndpointMuteGuardKeywords);
+        cfg.OutputEndpointMuteGuardKeywords = ["  Display Audio  ", "", "display audio", "Reference DAC"];
+        cfg.Normalize();
+        Assert.Equal(["Display Audio", "Reference DAC"], cfg.OutputEndpointMuteGuardKeywords);
+        var clonedWithKeywords = cfg.Clone();
+        clonedWithKeywords.OutputEndpointMuteGuardKeywords.Add("Extra");
+        Assert.Equal(2, cfg.OutputEndpointMuteGuardKeywords.Count);
+        Assert.Equal(cfg.GuardOutputEndpointsAgainstMute, clonedWithKeywords.GuardOutputEndpointsAgainstMute);
     }
 
     [Fact]
